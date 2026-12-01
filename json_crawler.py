@@ -27,15 +27,17 @@ DEFAULT_CONFIG = {
     "max_vendors_per_run": 0,
     "test_mode": False,
     "test_mode_limit": 1,
-    "delay_between_vendors_sec": 4.0,
-    "delay_jitter_sec": 2.0,
-    "delay_between_images_sec": 0.05,
-    "download_concurrency": 4,
-    "menu_resolution": "s0",
+    "delay_between_vendors_sec": 3.5,
+    "delay_jitter_sec": 1.5,
+    "empty_vendor_delay_sec": 2.0,
+    "delay_between_images_sec": 0.15,
+    "download_concurrency": 3,
+    "menu_resolution": "s2048",
     "general_resolution": "s1600",
+    "image_format": "webp",
     "compress_images": True,
-    "menu_jpeg_quality": 88,
-    "general_jpeg_quality": 85,
+    "menu_jpeg_quality": 85,
+    "general_jpeg_quality": 82,
     "max_retries": 3,
     "backoff_base_sec": 5.0,
     "page_timeout_ms": 60000,
@@ -43,6 +45,7 @@ DEFAULT_CONFIG = {
     "enable_menu": True,
     "enable_general": True,
     "max_general_images": 25,
+    "skip_empty_vendor": True,
     "resume": True,
     "consecutive_failure_limit": 5,
 }
@@ -51,23 +54,26 @@ DEFAULT_CONFIG = {
 class CrawlLogger:
     """Ghi log đồng thời ra console và file theo định dạng thời gian chuẩn."""
 
-    def __init__(self, log_file: str):
+    def __init__(self, log_file: str, overwrite: bool = True):
         self.log_file = log_file
         log_dir = os.path.dirname(log_file)
         if log_dir:
             os.makedirs(log_dir, exist_ok=True)
+        if overwrite:
+            with open(self.log_file, "w", encoding="utf-8"):
+                pass
+
+    def _write(self, text: str) -> None:
+        print(text, flush=True)
+        with open(self.log_file, "a", encoding="utf-8") as f:
+            f.write(text + "\n")
 
     def log(self, message: str) -> None:
         now = datetime.now().strftime("%H:%M:%S")
-        line = f"[{now}] {message}"
-        print(line, flush=True)
-        with open(self.log_file, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        self._write(f"[{now}] {message}")
 
     def raw(self, message: str) -> None:
-        print(message, flush=True)
-        with open(self.log_file, "a", encoding="utf-8") as f:
-            f.write(message + "\n")
+        self._write(message)
 
 
 def load_config(config_path: str) -> dict:
@@ -205,7 +211,7 @@ async def _process_vendor_with_retry(
     vendor_dir: str,
     config: dict,
     logger: CrawlLogger,
-) -> tuple[bool, int, int, str | None, str | None]:
+) -> tuple[bool, int, int, bool, str | None, str | None]:
     """Chạy cào một vendor kèm retry + exponential backoff cho lỗi tạm thời."""
     max_retries = max(0, int(config["max_retries"]))
     backoff_base = float(config["backoff_base_sec"])
@@ -213,6 +219,7 @@ async def _process_vendor_with_retry(
     enable_general = bool(config["enable_general"])
 
     vendor_succeeded = False
+    vendor_skipped_empty = False
     last_error = None
     circuit_trip_reason = None
     vendor_menu_saved = 0
@@ -234,12 +241,14 @@ async def _process_vendor_with_retry(
             max_general_images=int(config["max_general_images"]),
             enable_menu=cur_menu,
             enable_general=cur_general,
-            menu_resolution=str(config.get("menu_resolution", "s0")),
+            menu_resolution=str(config.get("menu_resolution", "s2048")),
             general_resolution=str(config.get("general_resolution", "s1600")),
+            image_format=str(config.get("image_format", "webp")),
             compress_images=bool(config.get("compress_images", True)),
-            menu_jpeg_quality=int(config.get("menu_jpeg_quality", 88)),
-            general_jpeg_quality=int(config.get("general_jpeg_quality", 85)),
-            download_concurrency=int(config.get("download_concurrency", 4)),
+            menu_jpeg_quality=int(config.get("menu_jpeg_quality", 85)),
+            general_jpeg_quality=int(config.get("general_jpeg_quality", 82)),
+            download_concurrency=int(config.get("download_concurrency", 3)),
+            skip_empty_vendor=bool(config.get("skip_empty_vendor", True)),
             crawler=crawler,
             http_client=http_client,
             page_timeout_ms=int(config["page_timeout_ms"]),
@@ -260,6 +269,17 @@ async def _process_vendor_with_retry(
             break
 
         if res.get("success"):
+            if res.get("skipped_empty"):
+                if cur_menu:
+                    flag_state["current_menu_done"] = True
+                if cur_general:
+                    flag_state["current_general_done"] = True
+                vendor_skipped_empty = True
+                vendor_succeeded = True
+                last_error = None
+                logger.log(f"{prefix} SKIPPED EMPTY (0 ảnh - không tạo thư mục)")
+                break
+
             part_failed = False
             if cur_menu:
                 if res.get("menu_errors", 0) == 0:
@@ -297,7 +317,7 @@ async def _process_vendor_with_retry(
             logger.log(f"{prefix} RETRY: {attempt + 1}/{max_retries} (chờ {wait_sec:.1f}s)")
             await asyncio.sleep(wait_sec)
 
-    return vendor_succeeded, vendor_menu_saved, vendor_general_saved, last_error, circuit_trip_reason
+    return vendor_succeeded, vendor_menu_saved, vendor_general_saved, vendor_skipped_empty, last_error, circuit_trip_reason
 
 
 async def run_batch_crawler(config: dict, logger: CrawlLogger) -> int:
@@ -343,6 +363,7 @@ async def run_batch_crawler(config: dict, logger: CrawlLogger) -> int:
         "total_input": total_in_file,
         "selected": len(vendors),
         "success": 0,
+        "skipped_empty": 0,
         "failed": 0,
         "skipped_invalid": invalid_skipped,
         "skipped_resumed": 0,
@@ -400,6 +421,7 @@ async def run_batch_crawler(config: dict, logger: CrawlLogger) -> int:
                             vendor_succeeded,
                             vendor_menu_saved,
                             vendor_general_saved,
+                            vendor_skipped_empty,
                             last_error,
                             circuit_trip_reason,
                         ) = await _process_vendor_with_retry(
@@ -432,7 +454,10 @@ async def run_batch_crawler(config: dict, logger: CrawlLogger) -> int:
                             )
                             break
 
-                        if vendor_succeeded:
+                        if vendor_skipped_empty:
+                            stats["skipped_empty"] += 1
+                            consecutive_failures = 0
+                        elif vendor_succeeded:
                             stats["success"] += 1
                             consecutive_failures = 0
                             logger.log(f"{prefix} SUCCESS")
@@ -465,9 +490,12 @@ async def run_batch_crawler(config: dict, logger: CrawlLogger) -> int:
                             break
 
                         if pos < len(pending_indices):
-                            base_delay = float(config["delay_between_vendors_sec"])
-                            jitter = random.uniform(0.0, max(0.0, float(config["delay_jitter_sec"])))
-                            sleep_sec = max(0.0, base_delay + jitter)
+                            if vendor_menu_saved == 0 and vendor_general_saved == 0:
+                                sleep_sec = max(0.0, float(config.get("empty_vendor_delay_sec", 2.0)))
+                            else:
+                                base_delay = float(config["delay_between_vendors_sec"])
+                                jitter = random.uniform(0.0, max(0.0, float(config["delay_jitter_sec"])))
+                                sleep_sec = max(0.0, base_delay + jitter)
                             if sleep_sec > 0:
                                 await asyncio.sleep(sleep_sec)
 
@@ -482,6 +510,7 @@ async def run_batch_crawler(config: dict, logger: CrawlLogger) -> int:
     logger.raw(f"  Tổng vendor trong JSON      : {stats['total_input']}")
     logger.raw(f"  Số vendor xử lý phiên này   : {stats['selected']}")
     logger.raw(f"  Thành công                  : {stats['success']}")
+    logger.raw(f"  Bỏ qua (0 ảnh)              : {stats['skipped_empty']}")
     logger.raw(f"  Thất bại                    : {stats['failed']}")
     logger.raw(f"  Bỏ qua (lỗi dữ liệu JSON)   : {stats['skipped_invalid']}")
     logger.raw(f"  Bỏ qua (đã xong khi resume) : {stats['skipped_resumed']}")

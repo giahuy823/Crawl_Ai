@@ -107,15 +107,17 @@ python crawl_images.py
 | `max_vendors_per_run` | Số vendor tối đa mỗi lần chạy (`0` = không giới hạn) | `0` |
 | `test_mode` | Bật/tắt chế độ chạy thử | `false` |
 | `test_mode_limit` | Số vendor đầu tiên khi bật `test_mode` | `1` |
-| `delay_between_vendors_sec` | Thời gian nghỉ cơ bản giữa các vendor (giây) | `4.0` |
-| `delay_jitter_sec` | Khoảng ngẫu nhiên cộng thêm vào thời gian nghỉ (giây) | `2.0` |
-| `delay_between_images_sec` | Thời gian nghỉ nhẹ sau mỗi lượt tải ảnh (giây) | `0.05` |
-| `download_concurrency` | Số luồng tải ảnh đồng thời từ CDN (`asyncio.Semaphore`) | `4` |
-| `menu_resolution` | Độ phân giải ảnh Menu từ Google CDN (`s0` = gốc, không `-p` crop) | `s0` |
+| `delay_between_vendors_sec` | Thời gian nghỉ cơ bản giữa các vendor có tải ảnh (giây) | `3.5` |
+| `delay_jitter_sec` | Khoảng ngẫu nhiên cộng thêm vào thời gian nghỉ (giây) | `1.5` |
+| `empty_vendor_delay_sec` | Thời gian chờ an toàn khi vendor không có ảnh để tránh quét trang dồn dập (giây) | `2.0` |
+| `delay_between_images_sec` | Thời gian nghỉ nhẹ sau mỗi lượt tải ảnh (giây) | `0.15` |
+| `download_concurrency` | Số luồng tải ảnh đồng thời từ CDN (`asyncio.Semaphore`) | `3` |
+| `menu_resolution` | Độ phân giải ảnh Menu từ Google CDN (`s2048` = 2048px nét, không `-p` crop) | `s2048` |
 | `general_resolution` | Độ phân giải ảnh General từ Google CDN (`s1600` = nét 2K, không crop) | `s1600` |
-| `compress_images` | Nén tối ưu JPEG bằng Pillow giữ nguyên 100% kích thước pixel | `true` |
-| `menu_jpeg_quality` | Chất lượng nén JPEG cho ảnh Menu (1–95) | `88` |
-| `general_jpeg_quality` | Chất lượng nén JPEG cho ảnh General (1–95) | `85` |
+| `image_format` | Định dạng ảnh lưu ra ổ đĩa (`webp` hoặc `jpg`) | `webp` |
+| `compress_images` | Nén tối ưu ảnh bằng Pillow giữ nguyên 100% kích thước pixel và hướng xoay EXIF | `true` |
+| `menu_jpeg_quality` | Chất lượng nén ảnh Menu (1–95) | `85` |
+| `general_jpeg_quality` | Chất lượng nén ảnh General (1–95) | `82` |
 | `max_retries` | Số lần thử lại tối đa khi gặp lỗi tạm thời | `3` |
 | `backoff_base_sec` | Thời gian chờ cơ sở cho Exponential Backoff (giây) | `5.0` |
 | `page_timeout_ms` | Timeout tải trang Google Maps (ms) | `60000` |
@@ -123,6 +125,7 @@ python crawl_images.py
 | `enable_menu` | Bật/tắt cào ảnh Menu | `true` |
 | `enable_general` | Bật/tắt cào ảnh General | `true` |
 | `max_general_images` | Số ảnh General tối đa mỗi vendor | `25` |
+| `skip_empty_vendor` | Bỏ qua không tạo thư mục nếu vendor không có ảnh Menu lẫn General (`0` ảnh) | `true` |
 | `resume` | Tiếp tục từ vị trí trong file cờ (`crawler_flag.json`) | `true` |
 | `consecutive_failure_limit` | Số vendor lỗi liên tiếp tối đa trước khi Circuit Breaker dừng tool | `5` |
 
@@ -143,12 +146,12 @@ python crawl_images.py
 output/
 └── <Tên_Nhà_Cung_Cấp>/
     ├── vendor_info.json              # Thông tin vendor (tên, url, stt, sđt, địa chỉ, số lượng ảnh)
-    ├── menu/                         # Ảnh thực đơn Menu (bản gốc =s0 không bị crop)
-    │   ├── menu_page_01.jpg
+    ├── menu/                         # Ảnh thực đơn Menu (carousel ngang, =s2048 không bị crop)
+    │   ├── menu_page_01.webp
     │   ├── ...
     │   └── menu_images_info.json
     └── general/                      # Ảnh chung của quán
-        ├── general_01.jpg
+        ├── general_01.webp
         ├── ...
         └── general_images_info.json
 ```

@@ -81,15 +81,30 @@ def _normalize_resolution_param(resolution: str | None) -> str:
     return "s0"
 
 
-def _optimize_jpeg_bytes(raw_bytes: bytes, jpeg_quality: int) -> bytes:
-    """Tối ưu dung lượng ảnh JPEG giữ nguyên 100% kích thước pixel gốc và hướng xoay."""
+def _normalize_image_format(image_format: str | None) -> str:
+    fmt = (image_format or "webp").strip().lower().lstrip(".")
+    if fmt in ("jpg", "jpeg"):
+        return "jpg"
+    return "webp"
+
+
+def _process_image_bytes(raw_bytes: bytes, image_format: str, quality: int, compress: bool) -> bytes:
+    """Chuyển đổi/tối ưu ảnh giữ nguyên 100% kích thước pixel gốc và hướng xoay EXIF."""
+    fmt = _normalize_image_format(image_format)
+    if fmt == "jpg" and not compress:
+        return raw_bytes
     try:
         with Image.open(BytesIO(raw_bytes)) as img:
             img = ImageOps.exif_transpose(img)
+            buf = BytesIO()
+            if fmt == "webp":
+                if img.mode not in ("RGB", "RGBA"):
+                    img = img.convert("RGB")
+                img.save(buf, format="WEBP", quality=quality, method=2)
+                return buf.getvalue()
             if img.mode not in ("RGB", "L"):
                 img = img.convert("RGB")
-            buf = BytesIO()
-            img.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
+            img.save(buf, format="JPEG", quality=quality, optimize=True)
             optimized = buf.getvalue()
             if len(optimized) < len(raw_bytes):
                 return optimized
@@ -104,14 +119,15 @@ async def download_image_with_status(
     save_path: str,
     timeout: float = 25.0,
     compress: bool = False,
-    jpeg_quality: int = 88,
+    jpeg_quality: int = 85,
+    image_format: str = "jpg",
 ) -> tuple[bool, int | None, str | None]:
     try:
         resp = await client.get(img_url, timeout=timeout, follow_redirects=True)
         if resp.status_code == 200:
-            content = resp.content
-            if compress:
-                content = await asyncio.to_thread(_optimize_jpeg_bytes, content, jpeg_quality)
+            content = await asyncio.to_thread(
+                _process_image_bytes, resp.content, image_format, jpeg_quality, compress
+            )
             with open(save_path, "wb") as f:
                 f.write(content)
             return True, 200, None
@@ -176,14 +192,16 @@ async def _download_image_batch(
     download_timeout_sec: float,
     delay_between_images_sec: float,
     verbose: bool,
-    concurrency: int = 4,
-    compress: bool = False,
-    jpeg_quality: int = 88,
+    concurrency: int = 3,
+    compress: bool = True,
+    jpeg_quality: int = 85,
+    image_format: str = "webp",
 ) -> tuple[list[dict], int, list[int], str | None]:
     """Tải song song có kiểm soát ảnh của một nhóm (menu/general) và kiểm tra mã lỗi HTTP."""
     if not urls:
         return [], 0, [], None
 
+    ext = _normalize_image_format(image_format)
     sem = asyncio.Semaphore(max(1, int(concurrency)))
     stop_event = asyncio.Event()
     total = len(urls)
@@ -195,7 +213,7 @@ async def _download_image_batch(
         async with sem:
             if stop_event.is_set():
                 return None, None, False
-            file_name = f"{file_prefix}_{idx:02d}.jpg"
+            file_name = f"{file_prefix}_{idx:02d}.{ext}"
             save_path = os.path.join(target_dir, file_name)
             ok, status_code, _ = await download_image_with_status(
                 http_client,
@@ -204,7 +222,19 @@ async def _download_image_batch(
                 timeout=download_timeout_sec,
                 compress=compress,
                 jpeg_quality=jpeg_quality,
+                image_format=ext,
             )
+            if not ok and status_code == 429 and not stop_event.is_set():
+                await asyncio.sleep(5.0)
+                ok, status_code, _ = await download_image_with_status(
+                    http_client,
+                    img_url,
+                    save_path,
+                    timeout=download_timeout_sec,
+                    compress=compress,
+                    jpeg_quality=jpeg_quality,
+                    image_format=ext,
+                )
             if ok:
                 results[idx - 1] = {"file_name": file_name, "url": img_url}
                 if verbose:
@@ -249,7 +279,11 @@ def create_browser_config(
         use_managed_browser=True,
         viewport_width=1280,
         viewport_height=800,
-        user_agent_mode="random"
+        user_agent_mode="random",
+        extra_args=[
+            "--disk-cache-size=52428800",
+            "--media-cache-size=52428800",
+        ],
     )
 
 
@@ -466,8 +500,8 @@ def build_js_code(
         }}
     }}
 
-    // Module 3: Mở kho ảnh và thu thập thêm ảnh Menu (nếu bật)
-    if (ENABLE_MENU || ENABLE_GENERAL) {{
+    // Module 3: Mở kho ảnh cho phần General (Menu chỉ cuộn ngang ở Module 2, không cuộn dọc)
+    if (ENABLE_GENERAL) {{
         const findGalleryFeed = () => (
             document.querySelector('div[role="feed"]') ||
             document.querySelector('div.m6QErb.DxyBCb') ||
@@ -498,51 +532,7 @@ def build_js_code(
         if (heroBtn) {{
             heroBtn.click();
             await waitUntil(() => !!findGalleryFeed(), 3000, 250);
-            await sleep(400);
-        }}
-
-        if (ENABLE_MENU) {{
-            const galleryMenuChip = Array.from(document.querySelectorAll('button, div[role="tab"]')).find(b => {{
-                const txt = (b.textContent || '').trim().toLowerCase();
-                const aria = (b.getAttribute('aria-label') || '').toLowerCase();
-                return (txt === 'menu' || txt === 'thực đơn' || aria === 'menu' || aria === 'thực đơn') && !b.className.includes('wR3cXd');
-            }});
-
-            if (galleryMenuChip) {{
-                galleryMenuChip.click();
-                await waitUntil(() => {{
-                    const f = findGalleryFeed();
-                    return f && f.querySelectorAll('img').length > 0;
-                }}, 2500, 250);
-                await sleep(350);
-
-                const photoFeed = findGalleryFeed();
-                if (photoFeed) {{
-                    let unchangedFeed = 0;
-                    for (let i = 0; i < 8; i++) {{
-                        const beforeCount = collectedMenuSet.size;
-                        const beforeTop = photoFeed.scrollTop;
-                        photoFeed.scrollTop += 900;
-                        await sleep(550);
-
-                        photoFeed.querySelectorAll('img').forEach(img => {{
-                            if (img.src && img.src.includes('googleusercontent.com') && img.width > 50 && img.height > 50) {{
-                                collectedMenuSet.add(img.src);
-                            }}
-                        }});
-
-                        if (photoFeed.scrollTop === beforeTop && collectedMenuSet.size === beforeCount) {{
-                            break;
-                        }}
-                        unchangedFeed = (collectedMenuSet.size === beforeCount) ? (unchangedFeed + 1) : 0;
-                        if (unchangedFeed >= 2) break;
-                    }}
-                }}
-            }}
-
-            if (window.logDebug) {{
-                await window.logDebug(`[Tong hop Menu] Da thu thap tong cong: ${{collectedMenuSet.size}} anh.`);
-            }}
+            await sleep(350);
         }}
     }}
 
@@ -550,6 +540,12 @@ def build_js_code(
     const collectedGeneralSet = new Set();
 
     if (ENABLE_GENERAL) {{
+        const findGalleryFeed = () => (
+            document.querySelector('div[role="feed"]') ||
+            document.querySelector('div.m6QErb.DxyBCb') ||
+            document.querySelector('div[aria-label*="Photos"]')
+        );
+
         const allChip = Array.from(document.querySelectorAll('button, div[role="tab"]')).find(b => {{
             const txt = (b.textContent || '').trim().toLowerCase();
             const aria = (b.getAttribute('aria-label') || '').toLowerCase();
@@ -559,16 +555,13 @@ def build_js_code(
         if (allChip) {{
             allChip.click();
             await waitUntil(() => {{
-                const f = document.querySelector('div[role="feed"], div.m6QErb.DxyBCb, div[aria-label*="Photos"]');
+                const f = findGalleryFeed();
                 return f && f.querySelectorAll('img').length > 0;
             }}, 2500, 250);
             await sleep(350);
         }}
 
-        const generalFeed = document.querySelector('div[role="feed"]') ||
-                            document.querySelector('div.m6QErb.DxyBCb') ||
-                            document.querySelector('div[aria-label*="Photos"]') ||
-                            document.querySelector('div[role="main"]');
+        const generalFeed = findGalleryFeed();
 
         if (generalFeed) {{
             let unchangedGen = 0;
@@ -699,12 +692,14 @@ async def _run_vendor_crawl(
     max_general_images: int = MAX_GENERAL_IMAGES,
     enable_menu: bool = True,
     enable_general: bool = True,
-    menu_resolution: str = "s0",
+    menu_resolution: str = "s2048",
     general_resolution: str = "s1600",
+    image_format: str = "webp",
     compress_images: bool = True,
-    menu_jpeg_quality: int = 88,
-    general_jpeg_quality: int = 85,
-    download_concurrency: int = 4,
+    menu_jpeg_quality: int = 85,
+    general_jpeg_quality: int = 82,
+    download_concurrency: int = 3,
+    skip_empty_vendor: bool = False,
     page_timeout_ms: int = 60000,
     download_timeout_sec: float = 25.0,
     delay_between_images_sec: float = 0.0,
@@ -805,19 +800,20 @@ async def _run_vendor_crawl(
     menu_dir = os.path.join(vendor_dir, "menu")
     general_dir = os.path.join(vendor_dir, "general")
 
-    os.makedirs(menu_dir, exist_ok=True)
-    os.makedirs(general_dir, exist_ok=True)
-
     menu_json_path = os.path.join(menu_dir, "menu_images_info.json")
     general_json_path = os.path.join(general_dir, "general_images_info.json")
 
     menu_res_param = _normalize_resolution_param(menu_resolution)
     general_res_param = _normalize_resolution_param(general_resolution)
+    img_ext = _normalize_image_format(image_format)
 
     menu_urls = clean_image_list(raw_menu, resolution=menu_res_param) if enable_menu else []
     known_menu_bases = {_extract_image_base(u) for u in menu_urls}
+    existing_menu_logs = [] if enable_menu else _load_existing_json_list(menu_json_path)
+    existing_general_logs = [] if enable_general else _load_existing_json_list(general_json_path)
+
     if enable_general and not enable_menu:
-        for existing_item in _load_existing_json_list(menu_json_path):
+        for existing_item in existing_menu_logs:
             if existing_item.get("url"):
                 known_menu_bases.add(_extract_image_base(existing_item["url"]))
 
@@ -827,6 +823,30 @@ async def _run_vendor_crawl(
             if _extract_image_base(u) not in known_menu_bases:
                 general_urls.append(u)
         general_urls = general_urls[:max_general_images]
+
+    if skip_empty_vendor and not menu_urls and not general_urls and not existing_menu_logs and not existing_general_logs:
+        if verbose:
+            print(f"\nBO QUA [{clean_vendor_name.upper()}]: 0 ảnh (không tạo thư mục).")
+        return {
+            "success": True,
+            "skipped_empty": True,
+            "vendor_name": vendor_name,
+            "target_url": target_url,
+            "vendor_dir": vendor_dir,
+            "menu_count": 0,
+            "general_count": 0,
+            "menu_saved_this_run": 0,
+            "general_saved_this_run": 0,
+            "menu_errors": 0,
+            "general_errors": 0,
+            "http_statuses": [],
+            "block_reason": None,
+            "error": None,
+            "error_type": None,
+        }
+
+    os.makedirs(menu_dir, exist_ok=True)
+    os.makedirs(general_dir, exist_ok=True)
 
     dirs_to_clear = []
     if enable_menu:
@@ -847,8 +867,8 @@ async def _run_vendor_crawl(
         print(f"  Số lượng ảnh Menu: {len(menu_urls)} ảnh")
         print(f"  Số lượng ảnh Chung: {len(general_urls)} ảnh")
 
-    menu_logs = [] if enable_menu else _load_existing_json_list(menu_json_path)
-    general_logs = [] if enable_general else _load_existing_json_list(general_json_path)
+    menu_logs = [] if enable_menu else existing_menu_logs
+    general_logs = [] if enable_general else existing_general_logs
     menu_errors = 0
     general_errors = 0
     http_statuses = []
@@ -870,6 +890,7 @@ async def _run_vendor_crawl(
                 concurrency=download_concurrency,
                 compress=compress_images,
                 jpeg_quality=menu_jpeg_quality,
+                image_format=img_ext,
             )
             http_statuses.extend(menu_statuses)
 
@@ -892,6 +913,7 @@ async def _run_vendor_crawl(
                 concurrency=download_concurrency,
                 compress=compress_images,
                 jpeg_quality=general_jpeg_quality,
+                image_format=img_ext,
             )
             http_statuses.extend(gen_statuses)
 
@@ -904,7 +926,8 @@ async def _run_vendor_crawl(
         "target_url": target_url,
         "total_menu_images": len(menu_logs),
         "total_general_images": len(general_logs),
-        "resolution": f"menu={menu_res_param}, general={general_res_param} (Full uncropped)",
+        "image_format": img_ext,
+        "resolution": f"menu={menu_res_param}, general={general_res_param} ({img_ext.upper()}, Full uncropped)",
     }
     if vendor_metadata:
         for key in ("stt", "phone", "address", "cuisineType"):
@@ -922,6 +945,7 @@ async def _run_vendor_crawl(
 
     return {
         "success": block_reason is None,
+        "skipped_empty": False,
         "vendor_name": vendor_name,
         "target_url": target_url,
         "vendor_dir": vendor_dir,
@@ -946,12 +970,14 @@ async def crawl_single_vendor(
     max_general_images: int = MAX_GENERAL_IMAGES,
     enable_menu: bool = True,
     enable_general: bool = True,
-    menu_resolution: str = "s0",
+    menu_resolution: str = "s2048",
     general_resolution: str = "s1600",
+    image_format: str = "webp",
     compress_images: bool = True,
-    menu_jpeg_quality: int = 88,
-    general_jpeg_quality: int = 85,
-    download_concurrency: int = 4,
+    menu_jpeg_quality: int = 85,
+    general_jpeg_quality: int = 82,
+    download_concurrency: int = 3,
+    skip_empty_vendor: bool = False,
     crawler: AsyncWebCrawler | None = None,
     http_client: httpx.AsyncClient | None = None,
     profile_dir: str = PROFILE_DIR,
@@ -984,10 +1010,12 @@ async def crawl_single_vendor(
             enable_general=enable_general,
             menu_resolution=menu_resolution,
             general_resolution=general_resolution,
+            image_format=image_format,
             compress_images=compress_images,
             menu_jpeg_quality=menu_jpeg_quality,
             general_jpeg_quality=general_jpeg_quality,
             download_concurrency=download_concurrency,
+            skip_empty_vendor=skip_empty_vendor,
             page_timeout_ms=page_timeout_ms,
             download_timeout_sec=download_timeout_sec,
             delay_between_images_sec=delay_between_images_sec,
