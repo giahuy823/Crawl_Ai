@@ -103,13 +103,16 @@ python crawl_images.py
 | `input_json` | Đường dẫn file JSON đầu vào | `data/input/vendors.json` |
 | `output_dir` | Thư mục lưu ảnh đầu ra | `output` |
 | `flag_file` | File cờ checkpoint phục vụ Resume (xóa để chạy lại từ đầu) | `data/progress/crawler_flag.json` |
-| `log_file` | File lưu lịch sử log | `data/logs/crawler.log` |
+| `log_file` | File log phiên chạy (ghi đè mới ở mỗi lần chạy) | `data/logs/crawler.log` |
 | `max_vendors_per_run` | Số vendor tối đa mỗi lần chạy (`0` = không giới hạn) | `0` |
 | `test_mode` | Bật/tắt chế độ chạy thử | `false` |
 | `test_mode_limit` | Số vendor đầu tiên khi bật `test_mode` | `1` |
 | `delay_between_vendors_sec` | Thời gian nghỉ cơ bản giữa các vendor có tải ảnh (giây) | `3.5` |
 | `delay_jitter_sec` | Khoảng ngẫu nhiên cộng thêm vào thời gian nghỉ (giây) | `1.5` |
 | `empty_vendor_delay_sec` | Thời gian chờ an toàn khi vendor không có ảnh để tránh quét trang dồn dập (giây) | `2.0` |
+| `batch_pause_every` | Số vendor xử lý trong phiên trước mỗi lần đóng Chrome nghỉ giải lao (`0` = tắt) | `100` |
+| `batch_pause_sec` | Thời gian nghỉ giải lao sau mỗi cụm vendor (giây) | `120.0` |
+| `batch_pause_jitter_sec` | Khoảng ngẫu nhiên cộng thêm vào thời gian nghỉ giải lao (giây) | `0.0` |
 | `delay_between_images_sec` | Thời gian nghỉ nhẹ sau mỗi lượt tải ảnh (giây) | `0.15` |
 | `download_concurrency` | Số luồng tải ảnh đồng thời từ CDN (`asyncio.Semaphore`) | `3` |
 | `menu_resolution` | Độ phân giải ảnh Menu từ Google CDN (`s2048` = 2048px nét, không `-p` crop) | `s2048` |
@@ -126,6 +129,7 @@ python crawl_images.py
 | `enable_general` | Bật/tắt cào ảnh General | `true` |
 | `max_general_images` | Số ảnh General tối đa mỗi vendor | `25` |
 | `skip_empty_vendor` | Bỏ qua không tạo thư mục nếu vendor không có ảnh Menu lẫn General (`0` ảnh) | `true` |
+| `popup_log` | Tự động bật cửa sổ PowerShell riêng hiển thị chi tiết `crawler.log` theo thời gian thực (`--no-popup` để tắt) | `true` |
 | `resume` | Tiếp tục từ vị trí trong file cờ (`crawler_flag.json`) | `true` |
 | `consecutive_failure_limit` | Số vendor lỗi liên tiếp tối đa trước khi Circuit Breaker dừng tool | `5` |
 
@@ -133,7 +137,7 @@ python crawl_images.py
 
 ## CƠ CHẾ AN TOÀN & PHỤC HỒI (RESUME)
 
-- **Rate Limiting**: Tự động nghỉ giữa các vendor (`delay_between_vendors_sec + jitter`) và giãn cách tải từng ảnh để tránh gây tải đột biến.
+- **Rate Limiting & Batch Cooldown**: Tự động nghỉ giữa các vendor (`delay_between_vendors_sec + jitter`), giãn cách tải từng ảnh, và sau mỗi `batch_pause_every` quán sẽ tự đóng trình duyệt Chrome, nghỉ `batch_pause_sec` rồi mở mới lại để giảm tải và xả RAM.
 - **Retry & Exponential Backoff**: Chỉ thử lại khi gặp lỗi tạm thời (timeout, lỗi mạng). Không thử lại vô hạn.
 - **Circuit Breaker**: Tự động lưu file cờ và dừng phiên chạy nếu phát hiện **CAPTCHA / Unusual Traffic**, **HTTP 429 / 403**, **phiên đăng nhập Google hết hạn**, hoặc lỗi liên tiếp vượt ngưỡng `consecutive_failure_limit`. Tool không tự vượt CAPTCHA; người vận hành kiểm tra nguyên nhân trước khi chạy lại.
 - **Resume gọn nhẹ bằng File Cờ (`data/progress/crawler_flag.json`)**: Chỉ lưu con trỏ vị trí hiện tại (`current_index`, `current_stt`) và 2 cờ `current_menu_done` / `current_general_done`. Khi chạy lại sẽ bỏ qua các quán trước vị trí hiện tại và cào tiếp phần còn dở. **Xóa file cờ này (hoặc dùng `--no-resume`) để chạy lại từ đầu.**

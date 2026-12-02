@@ -122,7 +122,7 @@ async def download_image_with_status(
     jpeg_quality: int = 85,
     image_format: str = "jpg",
 ) -> tuple[bool, int | None, str | None]:
-    try:
+    async def _fetch_and_save() -> tuple[bool, int | None, str | None]:
         resp = await client.get(img_url, timeout=timeout, follow_redirects=True)
         if resp.status_code == 200:
             content = await asyncio.to_thread(
@@ -133,6 +133,12 @@ async def download_image_with_status(
             return True, 200, None
         print(f"  [Lỗi HTTP {resp.status_code}] {img_url}")
         return False, resp.status_code, f"HTTP {resp.status_code}"
+
+    try:
+        return await asyncio.wait_for(_fetch_and_save(), timeout=max(10.0, float(timeout) + 15.0))
+    except asyncio.TimeoutError:
+        print(f"  [Lỗi Timeout] Tải ảnh quá thời gian ({img_url})")
+        return False, None, "Download timeout"
     except Exception as e:
         print(f"  [Lỗi tải] {e}")
         return False, None, str(e)
@@ -271,7 +277,8 @@ async def _download_image_batch(
 # ==============================================================================
 def create_browser_config(
     profile_dir: str = PROFILE_DIR,
-    headless: bool = True
+    headless: bool = True,
+    verbose: bool = True,
 ) -> BrowserConfig:
     return BrowserConfig(
         headless=headless,
@@ -280,6 +287,7 @@ def create_browser_config(
         viewport_width=1280,
         viewport_height=800,
         user_agent_mode="random",
+        verbose=verbose,
         extra_args=[
             "--disk-cache-size=52428800",
             "--media-cache-size=52428800",
@@ -310,7 +318,30 @@ def build_js_code(
     const ENABLE_GENERAL = {enable_general_js};
     const MAX_GENERAL_LIMIT = {max_general_js};
 
-    // Module 1: Xử lý Popup và Tên nhà cung cấp
+    const isValidImageUrl = (url) => {{
+        if (!url) return false;
+        const u = url.toLowerCase();
+        const junk = [
+            'logo', 'icon', 'avatar', 'banner', 'ad-', 'pixel',
+            '/a/', '/a-/', '/ogw/', 'default-user',
+            '/maps/vt', 'vt/pb=', 'gstatic.com'
+        ];
+        return !u.endsWith('.svg') && !junk.some(k => u.includes(k));
+    }};
+    const extractImageBase = (url) => {{
+        const clean = (url || '').split('&quot;')[0].split('"')[0].split("'")[0];
+        return clean.includes('googleusercontent') ? clean.split('=')[0] : clean.split('?')[0];
+    }};
+
+    // Module 1: Đợi khung thông tin quán render, xử lý Popup và Tên nhà cung cấp
+    await waitUntil(() => !!(
+        document.querySelector('h1') &&
+        (
+            document.querySelector('button[role="tab"], div[role="tab"]') ||
+            document.querySelector('button[jsaction*="heroHeaderImage"], button[aria-label*="Photo of"], button[aria-label*="Ảnh về"], button.aoRNLd')
+        )
+    ), 4500, 200);
+
     const dismissBtn = Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim().toLowerCase() === 'dismiss');
     if (dismissBtn) {{ dismissBtn.click(); await sleep(350); }}
 
@@ -329,15 +360,34 @@ def build_js_code(
     }}
 
     // Module 2: Thu thập ảnh Menu (Thanh cuộn ngang)
-    const collectedMenuSet = new Set();
+    const collectedMenuMap = new Map();
+    const addMenuUrl = (url) => {{
+        const clean = (url || '').split('&quot;')[0].split('"')[0].split("'")[0];
+        if (!isValidImageUrl(clean)) return;
+        const base = extractImageBase(clean);
+        if (base && !collectedMenuMap.has(base)) {{
+            collectedMenuMap.set(base, clean);
+        }}
+    }};
     let clickedMenuTab = false;
 
     if (ENABLE_MENU) {{
-        const findMenuHeading = () => Array.from(document.querySelectorAll('h2, div, span')).find(el => {{
-            const t = el.textContent.trim().toLowerCase();
-            const r = el.getBoundingClientRect();
-            return (t === 'menu' || t === 'thực đơn') && r.top > 150 && r.top < 600;
-        }});
+        const isHeadingCandidate = (el) => {{
+            if (!el || el.closest('[role="tablist"], [role="tab"], button, a')) return false;
+            const cls = typeof el.className === 'string' ? el.className : '';
+            if (cls.includes('Io6YTe') || cls.includes('LRkQ2') || cls.includes('Gpq6kf')) return false;
+            return true;
+        }};
+
+        const findMenuHeading = () => {{
+            const matchHeading = (selector) => Array.from(document.querySelectorAll(selector)).find(el => {{
+                if (!isHeadingCandidate(el)) return false;
+                const t = el.textContent.trim().toLowerCase();
+                const r = el.getBoundingClientRect();
+                return (t === 'menu' || t === 'thực đơn') && r.top >= 110 && r.top < 600;
+            }});
+            return matchHeading('h2') || matchHeading('div, span');
+        }};
 
         let menuBtn = Array.from(document.querySelectorAll('button, div[role="tab"]')).find(b => {{
             const txt = (b.textContent || '').trim().toLowerCase();
@@ -358,14 +408,15 @@ def build_js_code(
 
         const getMenuBounds = () => {{
             const menuHeading = findMenuHeading();
-            
+            const topLimit = menuHeading ? menuHeading.getBoundingClientRect().top : 120;
+
             const hlHeading = Array.from(document.querySelectorAll('h2, div, span')).find(el => {{
+                if (!isHeadingCandidate(el)) return false;
                 const t = el.textContent.trim().toLowerCase();
                 const r = el.getBoundingClientRect();
-                return (t === 'highlights' || t === 'món nổi bật' || t === 'phổ biến') && r.top > 250;
+                return (t === 'highlights' || t === 'món nổi bật' || t === 'phổ biến') && r.top > Math.max(200, topLimit + 20);
             }});
 
-            const topLimit = menuHeading ? menuHeading.getBoundingClientRect().top : 250;
             const bottomLimit = hlHeading ? hlHeading.getBoundingClientRect().top : (topLimit + 280);
 
             return {{ topLimit, bottomLimit }};
@@ -389,7 +440,7 @@ def build_js_code(
                 if (carousel) {{
                     carousel.querySelectorAll('img').forEach(img => {{
                         if (img.src && img.src.includes('googleusercontent.com')) {{
-                            collectedMenuSet.add(img.src);
+                            addMenuUrl(img.src);
                         }}
                     }});
                 }}
@@ -399,7 +450,7 @@ def build_js_code(
                     if (r.top >= topLimit - 20 && r.bottom <= bottomLimit + 20) {{
                         const img = b.querySelector('img');
                         if (img && img.src && img.src.includes('googleusercontent.com')) {{
-                            collectedMenuSet.add(img.src);
+                            addMenuUrl(img.src);
                         }}
                     }}
                 }});
@@ -408,7 +459,7 @@ def build_js_code(
                     if (!img.src || !img.src.includes('googleusercontent.com')) return;
                     const r = img.getBoundingClientRect();
                     if (r.top >= topLimit - 10 && r.bottom <= bottomLimit + 10 && r.width > 40 && r.height > 40) {{
-                        collectedMenuSet.add(img.src);
+                        addMenuUrl(img.src);
                     }}
                 }});
             }};
@@ -436,7 +487,7 @@ def build_js_code(
                 }});
             }};
 
-            let prevCount = collectedMenuSet.size;
+            let prevCount = collectedMenuMap.size;
             let unchanged = 0;
             for (let step = 0; step < 40; step++) {{
                 const {{ topLimit, bottomLimit }} = getMenuBounds();
@@ -472,7 +523,7 @@ def build_js_code(
                 await sleep(650);
                 collectFromMenuCarouselOnly();
 
-                if (collectedMenuSet.size === prevCount) {{
+                if (collectedMenuMap.size === prevCount) {{
                     unchanged++;
                     if (!getMenuNextBtn() && unchanged >= 2) {{
                         break;
@@ -484,28 +535,55 @@ def build_js_code(
                             await sleep(800);
                             collectFromMenuCarouselOnly();
                         }}
-                        if (collectedMenuSet.size === prevCount) {{
+                        if (collectedMenuMap.size === prevCount) {{
                             break;
                         }}
                     }}
                 }} else {{
                     unchanged = 0;
-                    prevCount = collectedMenuSet.size;
+                    prevCount = collectedMenuMap.size;
                 }}
             }}
         }}
 
         if (window.logDebug) {{
-            await window.logDebug(`[Menu Carousel] Da thu thap: ${{collectedMenuSet.size}} anh.`);
+            await window.logDebug(`[Menu Carousel] Da thu thap: ${{collectedMenuMap.size}} anh.`);
         }}
     }}
 
     // Module 3: Mở kho ảnh cho phần General (Menu chỉ cuộn ngang ở Module 2, không cuộn dọc)
+    const countFeedMedia = (el) => {{
+        if (!el) return 0;
+        return el.querySelectorAll('img').length + el.querySelectorAll('[style*="googleusercontent.com"]').length;
+    }};
+
+    const findGalleryFeed = () => {{
+        const candidates = [
+            document.querySelector('div[role="feed"]'),
+            ...Array.from(document.querySelectorAll('div.m6QErb.DxyBCb')),
+            document.querySelector('div[aria-label*="Photos"]'),
+            document.querySelector('div[aria-label*="Ảnh"]'),
+        ].filter(Boolean);
+        return (
+            candidates.find(el => el.scrollHeight > el.clientHeight && countFeedMedia(el) > 0) ||
+            candidates.find(el => countFeedMedia(el) > 0) ||
+            candidates[0] ||
+            null
+        );
+    }};
+
     if (ENABLE_GENERAL) {{
-        const findGalleryFeed = () => (
-            document.querySelector('div[role="feed"]') ||
-            document.querySelector('div.m6QErb.DxyBCb') ||
-            document.querySelector('div[aria-label*="Photos"]')
+        const findHeroTrigger = () => (
+            document.querySelector('button[aria-label*="Photo of"]') ||
+            document.querySelector('button[aria-label*="Ảnh về"]') ||
+            document.querySelector('button.aoRNLd') ||
+            document.querySelector('button[jsaction*="heroHeaderImage"]') ||
+            document.querySelector('button.zEjzpe') ||
+            Array.from(document.querySelectorAll('button')).find(b => {{
+                const txt = (b.textContent || '').trim().toLowerCase();
+                return txt.includes('see photos') || txt.includes('xem ảnh');
+            }}) ||
+            document.querySelector('div.AeaXub')
         );
 
         let overviewBtn = Array.from(document.querySelectorAll('button, div[role="tab"]')).find(b => {{
@@ -514,38 +592,35 @@ def build_js_code(
         }});
         if (overviewBtn && clickedMenuTab) {{
             overviewBtn.click();
-            await waitUntil(() => !!(
-                document.querySelector('button[aria-label*="Photo of"]') ||
-                document.querySelector('button[aria-label*="Ảnh về"]') ||
-                document.querySelector('button.aoRNLd') ||
-                document.querySelector('button[jsaction*="heroHeaderImage"]') ||
-                document.querySelector('div.AeaXub')
-            ), 2200, 200);
+            await waitUntil(() => !!findHeroTrigger(), 3000, 200);
             await sleep(300);
+        }} else {{
+            await waitUntil(() => !!findHeroTrigger(), 3000, 200);
         }}
 
-        const heroBtn = document.querySelector('button[aria-label*="Photo of"]') ||
-                        document.querySelector('button[aria-label*="Ảnh về"]') ||
-                        document.querySelector('button.aoRNLd') ||
-                        document.querySelector('button[jsaction*="heroHeaderImage"]') ||
-                        document.querySelector('div.AeaXub');
+        const heroBtn = findHeroTrigger();
         if (heroBtn) {{
             heroBtn.click();
-            await waitUntil(() => !!findGalleryFeed(), 3000, 250);
+            await waitUntil(() => {{
+                const f = findGalleryFeed();
+                return !!f && countFeedMedia(f) > 0;
+            }}, 3500, 250);
             await sleep(350);
         }}
     }}
 
     // Module 4: Thu thập ảnh chung (General)
-    const collectedGeneralSet = new Set();
+    const collectedGeneralMap = new Map();
+    const addGeneralUrl = (url) => {{
+        const clean = (url || '').split('&quot;')[0].split('"')[0].split("'")[0];
+        if (!isValidImageUrl(clean)) return;
+        const base = extractImageBase(clean);
+        if (base && !collectedMenuMap.has(base) && !collectedGeneralMap.has(base)) {{
+            collectedGeneralMap.set(base, clean);
+        }}
+    }};
 
     if (ENABLE_GENERAL) {{
-        const findGalleryFeed = () => (
-            document.querySelector('div[role="feed"]') ||
-            document.querySelector('div.m6QErb.DxyBCb') ||
-            document.querySelector('div[aria-label*="Photos"]')
-        );
-
         const allChip = Array.from(document.querySelectorAll('button, div[role="tab"]')).find(b => {{
             const txt = (b.textContent || '').trim().toLowerCase();
             const aria = (b.getAttribute('aria-label') || '').toLowerCase();
@@ -556,46 +631,55 @@ def build_js_code(
             allChip.click();
             await waitUntil(() => {{
                 const f = findGalleryFeed();
-                return f && f.querySelectorAll('img').length > 0;
+                return !!f && countFeedMedia(f) > 0;
             }}, 2500, 250);
             await sleep(350);
         }}
 
         const generalFeed = findGalleryFeed();
 
+        const collectGeneralFromFeed = (feed) => {{
+            if (!feed) return;
+            feed.querySelectorAll('img').forEach(img => {{
+                if (img.src && img.src.includes('googleusercontent.com') && img.width > 50 && img.height > 50) {{
+                    addGeneralUrl(img.src);
+                }}
+            }});
+            feed.querySelectorAll('[style*="googleusercontent.com"]').forEach(el => {{
+                const m = (el.style.backgroundImage || '').match(/url\\(["']?(https:\\/\\/[^"'\\)]+)["']?\\)/);
+                if (m) {{
+                    addGeneralUrl(m[1]);
+                }}
+            }});
+        }};
+
         if (generalFeed) {{
+            collectGeneralFromFeed(generalFeed);
+            const maxGeneralScrollSteps = Math.min(80, Math.max(10, Math.ceil(MAX_GENERAL_LIMIT / 2)));
             let unchangedGen = 0;
-            for (let gStep = 0; gStep < 10; gStep++) {{
-                const beforeCount = collectedGeneralSet.size;
+            for (let gStep = 0; gStep < maxGeneralScrollSteps; gStep++) {{
+                if (collectedGeneralMap.size >= MAX_GENERAL_LIMIT) break;
+                const beforeCount = collectedGeneralMap.size;
                 const beforeTop = generalFeed.scrollTop;
                 generalFeed.scrollTop += 900;
                 await sleep(550);
+                collectGeneralFromFeed(generalFeed);
+                if (collectedGeneralMap.size === beforeCount) {{
+                    await sleep(650);
+                    collectGeneralFromFeed(generalFeed);
+                }}
 
-                generalFeed.querySelectorAll('img').forEach(img => {{
-                    if (img.src && img.src.includes('googleusercontent.com') && img.width > 50 && img.height > 50) {{
-                        if (!collectedMenuSet.has(img.src)) {{
-                            collectedGeneralSet.add(img.src);
-                        }}
-                    }}
-                }});
-                generalFeed.querySelectorAll('div[style*="googleusercontent.com"], a[style*="googleusercontent.com"]').forEach(div => {{
-                    const m = (div.style.backgroundImage || '').match(/url\\(["']?(https:\\/\\/[^"'\\)]+)["']?\\)/);
-                    if (m && !collectedMenuSet.has(m[1])) {{
-                        collectedGeneralSet.add(m[1]);
-                    }}
-                }});
-
-                if (collectedGeneralSet.size >= MAX_GENERAL_LIMIT) break;
-                if (generalFeed.scrollTop === beforeTop && collectedGeneralSet.size === beforeCount) {{
+                if (collectedGeneralMap.size >= MAX_GENERAL_LIMIT) break;
+                if (generalFeed.scrollTop === beforeTop && collectedGeneralMap.size === beforeCount) {{
                     break;
                 }}
-                unchangedGen = (collectedGeneralSet.size === beforeCount) ? (unchangedGen + 1) : 0;
-                if (unchangedGen >= 2) break;
+                unchangedGen = (collectedGeneralMap.size === beforeCount) ? (unchangedGen + 1) : 0;
+                if (unchangedGen >= 3) break;
             }}
         }}
 
         if (window.logDebug) {{
-            await window.logDebug(`[General] Da thu thap: ${{collectedGeneralSet.size}} anh.`);
+            await window.logDebug(`[General] Da thu thap: ${{collectedGeneralMap.size}} anh duy nhat.`);
         }}
     }}
 
@@ -603,15 +687,15 @@ def build_js_code(
     if (window.saveCrawlData) {{
         await window.saveCrawlData({{
             vendor_name: vendorName,
-            menu_urls: Array.from(collectedMenuSet),
-            general_urls: Array.from(collectedGeneralSet)
+            menu_urls: Array.from(collectedMenuMap.values()),
+            general_urls: Array.from(collectedGeneralMap.values())
         }});
     }}
 
     return {{
         vendor_name: vendorName,
-        menu_count: collectedMenuSet.size,
-        general_count: collectedGeneralSet.size
+        menu_count: collectedMenuMap.size,
+        general_count: collectedGeneralMap.size
     }};
     """
 
@@ -629,8 +713,11 @@ def _attach_crawler_hooks(crawler: AsyncWebCrawler, state: dict) -> None:
         active_state["final_url"] = page.url
 
         try:
-            body_text = await page.evaluate(
-                "() => (document.body && document.body.innerText ? document.body.innerText.slice(0, 2000) : '')"
+            body_text = await asyncio.wait_for(
+                page.evaluate(
+                    "() => (document.body && document.body.innerText ? document.body.innerText.slice(0, 2000) : '')"
+                ),
+                timeout=10.0,
             )
         except Exception:
             body_text = ""
@@ -660,10 +747,16 @@ def _attach_crawler_hooks(crawler: AsyncWebCrawler, state: dict) -> None:
                 print(f"  [Debug] {msg}")
 
         async def move_mouse(x, y):
-            await page.mouse.move(x, y)
+            try:
+                await asyncio.wait_for(page.mouse.move(x, y), timeout=5.0)
+            except Exception:
+                pass
 
         async def wheel_scroll(dx, dy):
-            await page.mouse.wheel(dx, dy)
+            try:
+                await asyncio.wait_for(page.mouse.wheel(dx, dy), timeout=5.0)
+            except Exception:
+                pass
 
         for fn_name, fn_impl in [
             ("moveMouse", move_mouse),
@@ -723,13 +816,36 @@ async def _run_vendor_crawl(
     run_cfg = CrawlerRunConfig(
         cache_mode=CacheMode.BYPASS,
         js_code=js_code if "google.com/maps" in target_url else None,
-        wait_for="css:img",
+        wait_for="css:h1",
         page_timeout=page_timeout_ms,
-        delay_before_return_html=0.2
+        delay_before_return_html=0.2,
+        verbose=verbose,
     )
 
+    arun_timeout_sec = max(45.0, (page_timeout_ms / 1000.0) + 45.0)
     try:
-        result = await crawler.arun(url=target_url, config=run_cfg)
+        result = await asyncio.wait_for(
+            crawler.arun(url=target_url, config=run_cfg),
+            timeout=arun_timeout_sec,
+        )
+    except asyncio.TimeoutError:
+        err_msg = f"Quá thời gian cào trang ({arun_timeout_sec:.0f}s) - trình duyệt/CDP không phản hồi"
+        if verbose:
+            print(f"[Timeout] {err_msg}")
+        return {
+            "success": False,
+            "vendor_name": vendor_name_override or "Restaurant",
+            "target_url": target_url,
+            "vendor_dir": "",
+            "menu_count": 0,
+            "general_count": 0,
+            "menu_errors": 0,
+            "general_errors": 0,
+            "http_statuses": [],
+            "block_reason": run_state.get("block_reason"),
+            "error": err_msg,
+            "error_type": "browser_hang",
+        }
     except Exception as e:
         err_msg = str(e)
         err_type = "timeout" if "timeout" in err_msg.lower() else "network"
