@@ -1,6 +1,6 @@
 # CRAWL AI - GOOGLE MAPS MENU & GENERAL IMAGES CRAWLER
 
-Tool tự động cào ảnh thực đơn (**Menu**) và ảnh chung (**General**) từ Google Maps bằng Crawl4AI, nâng độ phân giải ảnh gốc không cắt xén (`=s0`), hỗ trợ chạy đơn lẻ hoặc chạy hàng loạt từ file JSON đầu vào với cơ chế giới hạn tốc độ, retry, circuit breaker và resume.
+Crawl AI tải ảnh thực đơn (**Menu**) và ảnh chung (**General**) từ Google Maps. Có thể tải ảnh một quán hoặc chạy theo danh sách JSON. Ảnh General được lấy từ thư viện mang tên quán đang xử lý, với giới hạn mặc định 35 ảnh mỗi quán khi chạy theo cấu hình dự án.
 
 ---
 
@@ -10,6 +10,7 @@ Tool tự động cào ảnh thực đơn (**Menu**) và ảnh chung (**General*
 Crawl_Ai/
 ├── crawl_images.py                 # Core crawler Google Maps (chạy lẻ hoặc làm module dùng lại)
 ├── json_crawler.py                 # Bộ điều phối cào hàng loạt từ danh sách JSON
+├── durable_crawler.py              # Chạy dài, lưu hàng chờ chạy bù (Linux/WSL)
 ├── login_account.py                # Script đăng nhập tài khoản Google lần đầu
 ├── requirements.txt                # Danh sách thư viện Python
 ├── config/
@@ -32,65 +33,87 @@ Crawl_Ai/
 
 ## HƯỚNG DẪN CÀI ĐẶT TRÊN MÁY MỚI
 
-### 1. Tạo môi trường ảo & cài đặt thư viện
-Mở Terminal (PowerShell hoặc CMD) tại thư mục dự án và chạy:
+### 1. Tải dự án và cài đặt
 
-```bash
-# Tạo môi trường ảo Python
-python -m venv venv
+Cần Python **3.11 trở lên**, Git và kết nối Internet. Máy cần mở được cửa sổ Chromium để đăng nhập Google lần đầu. Nếu đã tải dự án, mở terminal tại thư mục `Crawl_Ai` trên nhánh `feat/Huy` và thực hiện từ bước tạo môi trường Python.
 
-# Kích hoạt môi trường ảo (Windows PowerShell)
-.\venv\Scripts\activate
+**Windows PowerShell**
 
-# Cài đặt thư viện
-pip install -r requirements.txt
-
-# Cài đặt trình duyệt Chromium tương thích cho Crawl4AI
-crawl4ai-setup
+```powershell
+git clone --branch feat/Huy https://github.com/giahuy823/Crawl_Ai.git
+Set-Location Crawl_Ai
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\crawl4ai-setup.exe
 ```
 
-### 2. Kích hoạt tài khoản Google (Chỉ làm 1 lần đầu trên mỗi máy)
-> **Lưu ý:** Cookie đăng nhập Chrome trên Windows được mã hóa theo phần cứng (DPAPI) của từng máy, nên mỗi máy cần đăng nhập 1 lần để tạo session trong `chrome_profile/`.
+**Linux, macOS hoặc WSL có giao diện đồ họa**
 
 ```bash
-python login_account.py
+git clone --branch feat/Huy https://github.com/giahuy823/Crawl_Ai.git
+cd Crawl_Ai
+python3 -m venv .venv
+./.venv/bin/python -m pip install -r requirements.txt
+./.venv/bin/crawl4ai-setup
 ```
-- Đăng nhập tài khoản Google trên cửa sổ trình duyệt vừa mở (hoàn tất xác thực 2 bước nếu có).
-- Khi thấy avatar tài khoản xuất hiện ở góc trên, quay lại Terminal và nhấn **ENTER**.
+
+### 2. Đăng nhập Google
+
+Trên Windows, chạy `.\.venv\Scripts\python.exe login_account.py`. Trên Linux, macOS hoặc WSL, chạy `./.venv/bin/python login_account.py`.
+
+Đăng nhập trong Chromium vừa mở, hoàn tất xác minh nếu Google yêu cầu, rồi quay lại terminal nhấn **Enter**. Script lưu phiên đăng nhập trong `chrome_profile/` và tạo cờ `chrome_profile/.activated`. Thực hiện bước này trên từng máy hoặc khi Google yêu cầu đăng nhập lại.
 
 ---
 
 ## CÁCH SỬ DỤNG
 
-### Cách 1: Cào hàng loạt từ JSON (Khuyên dùng)
+### Cào hàng loạt từ JSON
 
-1. Chuẩn bị file JSON danh sách vendor (mặc định tại `data/input/vendors.json`), mỗi phần tử gồm các trường chính như `stt`, `title`, `url`, `phone`, `address`, `cuisineType`.
-2. Chỉnh thông số nếu cần trong `config/crawler_config.json`.
-3. Chạy lệnh:
+Mặc định crawler đọc `data/input/vendors.json`. Bản trên nhánh `feat/Huy` có 1.000 vendor. Để dùng danh sách khác, lưu tệp JSON dạng mảng và truyền đường dẫn bằng `--input`. Mỗi phần tử cần có `title` và `url` Google Maps. Có thể thêm `stt`, `phone`, `address` và `cuisineType` để lưu vào thông tin quán.
 
-```bash
-# Chạy thử với số lượng vendor trong test_mode_limit (mặc định 1 vendor)
-python json_crawler.py --test
-
-# Chạy toàn bộ danh sách theo config/crawler_config.json
-python json_crawler.py
-
-# Chỉ định file JSON đầu vào / thư mục đầu ra / giới hạn số lượng
-python json_crawler.py --input data/input/vendors.json --output output --limit 50
-
-# Chạy lại từ đầu (bỏ qua trạng thái resume cũ)
-python json_crawler.py --no-resume
-
-# Chỉ cào Menu hoặc chỉ cào General
-python json_crawler.py --no-general
-python json_crawler.py --no-menu
+```json
+[
+  {
+    "stt": "1",
+    "title": "Tên nhà hàng",
+    "url": "https://www.google.com/maps/place/Ten+Nha+Hang/"
+  }
+]
 ```
 
-### Cách 2: Cào 1 URL trực tiếp bằng `crawl_images.py`
+**Windows PowerShell**
 
-Mở `crawl_images.py`, cập nhật `TARGET_URL` và chạy:
+```powershell
+.\.venv\Scripts\python.exe json_crawler.py
+```
+
+**Linux, macOS hoặc WSL**
+
 ```bash
-python crawl_images.py
+./.venv/bin/python json_crawler.py
+```
+
+Ảnh lưu trong `output/`, log lưu tại `data/logs/crawler.log`. Có thể thay đổi tùy chọn trong `config/crawler_config.json`. Các ví dụ dưới đây dùng Python của môi trường ảo. Trên Windows, thay `./.venv/bin/python` bằng `.\.venv\Scripts\python.exe`.
+
+```bash
+# Chạy thử trên bản cài mới, mặc định giới hạn một quán
+./.venv/bin/python json_crawler.py --test
+
+# Chạy danh sách riêng theo cấu hình riêng
+./.venv/bin/python json_crawler.py --config config/mon-an.json --input data/input/mon-an.json
+
+# Chỉ tải Menu hoặc chỉ tải General
+./.venv/bin/python json_crawler.py --no-general
+./.venv/bin/python json_crawler.py --no-menu
+```
+
+`--test` dùng cờ của cấu hình đang chọn và giới hạn theo `test_mode_limit`. Tùy chọn `--limit 50` giới hạn phạm vi ở **50 vendor hợp lệ đầu tiên**. Khi đổi danh sách, tạo bản sao của tệp cấu hình rồi dùng đường dẫn `flag_file` riêng để mỗi danh sách có tiến độ riêng.
+
+### Cào một URL bằng `crawl_images.py`
+
+Mở `crawl_images.py`, cập nhật `TARGET_URL` thành URL Google Maps của quán rồi chạy:
+```bash
+./.venv/bin/python crawl_images.py
 ```
 *(Ảnh tải theo cách này lưu tại `downloaded_images/<Tên_Vendor>/menu` và `general`).*
 
@@ -102,9 +125,9 @@ python crawl_images.py
 |---|---|---|
 | `input_json` | Đường dẫn file JSON đầu vào | `data/input/vendors.json` |
 | `output_dir` | Thư mục lưu ảnh đầu ra | `output` |
-| `flag_file` | File cờ checkpoint phục vụ Resume (xóa để chạy lại từ đầu) | `data/progress/crawler_flag.json` |
-| `log_file` | File log phiên chạy (ghi đè mới ở mỗi lần chạy) | `data/logs/crawler.log` |
-| `max_vendors_per_run` | Số vendor tối đa mỗi lần chạy (`0` = không giới hạn) | `0` |
+| `flag_file` | Tệp lưu vị trí và các nhóm ảnh đã hoàn thành của quán hiện tại | `data/progress/crawler_flag.json` |
+| `log_file` | Tệp nhật ký, nối thêm nội dung qua các lần chạy | `data/logs/crawler.log` |
+| `max_vendors_per_run` | Giới hạn phạm vi từ đầu danh sách hợp lệ (`0` = toàn bộ) | `0` |
 | `test_mode` | Bật/tắt chế độ chạy thử | `false` |
 | `test_mode_limit` | Số vendor đầu tiên khi bật `test_mode` | `1` |
 | `delay_between_vendors_sec` | Thời gian nghỉ cơ bản giữa các vendor có tải ảnh (giây) | `3.5` |
@@ -123,24 +146,66 @@ python crawl_images.py
 | `general_jpeg_quality` | Chất lượng nén ảnh General (1–95) | `82` |
 | `max_retries` | Số lần thử lại tối đa khi gặp lỗi tạm thời | `3` |
 | `backoff_base_sec` | Thời gian chờ cơ sở cho Exponential Backoff (giây) | `5.0` |
+| `retry_jitter_sec` | Số giây ngẫu nhiên cộng thêm vào mỗi khoảng chờ thử lại | `1.0` |
 | `page_timeout_ms` | Timeout tải trang Google Maps (ms) | `60000` |
 | `download_timeout_sec` | Timeout tải từng ảnh (giây) | `25.0` |
 | `enable_menu` | Bật/tắt cào ảnh Menu | `true` |
 | `enable_general` | Bật/tắt cào ảnh General | `true` |
-| `max_general_images` | Số ảnh General tối đa mỗi vendor | `25` |
+| `max_general_images` | Số ảnh General tối đa mỗi vendor | `35` |
 | `skip_empty_vendor` | Bỏ qua không tạo thư mục nếu vendor không có ảnh Menu lẫn General (`0` ảnh) | `true` |
 | `popup_log` | Tự động bật cửa sổ PowerShell riêng hiển thị chi tiết `crawler.log` theo thời gian thực (`--no-popup` để tắt) | `true` |
 | `resume` | Tiếp tục từ vị trí trong file cờ (`crawler_flag.json`) | `true` |
-| `consecutive_failure_limit` | Số vendor lỗi liên tiếp tối đa trước khi Circuit Breaker dừng tool | `5` |
+| `consecutive_failure_limit` | Số vendor lỗi liên tiếp trước khi crawler đóng Chrome để nghỉ | `5` |
+| `consecutive_failure_cooldown_sec` | Số giây nghỉ trước khi mở lại Chrome và tiếp tục | `300` |
 
 ---
 
-## CƠ CHẾ AN TOÀN & PHỤC HỒI (RESUME)
+## CỜ TIẾN ĐỘ VÀ CỜ CHẠY BÙ
 
-- **Rate Limiting & Batch Cooldown**: Tự động nghỉ giữa các vendor (`delay_between_vendors_sec + jitter`), giãn cách tải từng ảnh, và sau mỗi `batch_pause_every` quán sẽ tự đóng trình duyệt Chrome, nghỉ `batch_pause_sec` rồi mở mới lại để giảm tải và xả RAM.
-- **Retry & Exponential Backoff**: Chỉ thử lại khi gặp lỗi tạm thời (timeout, lỗi mạng). Không thử lại vô hạn.
-- **Circuit Breaker**: Tự động lưu file cờ và dừng phiên chạy nếu phát hiện **CAPTCHA / Unusual Traffic**, **HTTP 429 / 403**, **phiên đăng nhập Google hết hạn**, hoặc lỗi liên tiếp vượt ngưỡng `consecutive_failure_limit`. Tool không tự vượt CAPTCHA; người vận hành kiểm tra nguyên nhân trước khi chạy lại.
-- **Resume gọn nhẹ bằng File Cờ (`data/progress/crawler_flag.json`)**: Chỉ lưu con trỏ vị trí hiện tại (`current_index`, `current_stt`) và 2 cờ `current_menu_done` / `current_general_done`. Khi chạy lại sẽ bỏ qua các quán trước vị trí hiện tại và cào tiếp phần còn dở. **Xóa file cờ này (hoặc dùng `--no-resume`) để chạy lại từ đầu.**
+### Tiếp tục sau khi dừng
+
+`json_crawler.py` ghi cờ chính vào `data/progress/crawler_flag.json`. `current_index` là **vị trí trong danh sách hợp lệ**, tính từ 1. `current_stt` là STT ghi trong tệp JSON. Hai cờ `current_menu_done` và `current_general_done` ghi nhóm ảnh nào đã xong ở quán hiện tại.
+
+Khi cần dừng, nhấn **Ctrl+C**. Để tiếp tục, chạy lại cùng lệnh, dùng cùng thứ tự vendor, thư mục ảnh và `flag_file`, với `resume: true`. Nếu muốn chạy lại từ đầu mà vẫn giữ mốc cũ, dùng một đường dẫn `flag_file` mới trong bản sao cấu hình.
+
+### Khi nào xuất hiện cờ chạy bù
+
+- Với lỗi tạm thời như tải trang chưa hoàn chỉnh, crawler mặc định có **1 lượt đầu và 3 lượt thử lại**. Ba khoảng nghỉ lần lượt khoảng **5–6, 10–11 và 20–21 giây**. Nếu Google yêu cầu chờ lâu hơn qua `Retry-After`, crawler dùng mốc đó.
+- Khi **5 quán liên tiếp** vẫn thất bại, crawler tạo cờ `data/progress/crawler_flag-retry-from-<vị trí>.json` trỏ tới quán **đầu chuỗi lỗi**. Nếu trùng tên, tệp mới có thêm hậu tố. Crawler đóng Chromium, nghỉ theo cấu hình và tiếp tục lượt chạy chính.
+- Danh sách từng quán lỗi và lý do nằm trong `data/logs/failed_vendors.jsonl`. CAPTCHA, yêu cầu xác minh hoặc HTTP 403 khiến phiên dừng để người dùng kiểm tra. Crawler giữ tiến độ đã ghi cho phiên tiếp theo.
+
+### Dùng cờ chạy bù trên máy cá nhân
+
+1. Mở `data/progress/` và chọn tệp `crawler_flag-retry-from-*.json` cần chạy. Ví dụ, tệp `crawler_flag-retry-from-83.json` bắt đầu ở vị trí 83.
+2. Sao chép `config/crawler_config.json` thành `config/crawler_config_retry.json`. Trong bản sao, đặt `flag_file` thành đường dẫn tới cờ bù đã chọn và giữ `resume: true`. Giữ cùng danh sách vendor theo thứ tự cũ và cùng `output_dir`.
+3. Chạy lệnh dưới đây. Tiến độ mới được ghi vào cờ bù đang chọn, nên cờ chính vẫn dùng được để tiếp tục phiên trước.
+
+```powershell
+.\.venv\Scripts\python.exe json_crawler.py --config config/crawler_config_retry.json
+```
+
+Crawler chạy từ vị trí trong cờ tới cuối phạm vi. Ví dụ, nếu cờ bắt đầu ở vị trí 83 và chỉ cần xem lại 5 dòng tiếp theo tính cả dòng 83, thêm `--limit 87`. Nếu chỉ muốn chạy các quán thực sự lỗi, tạo danh sách JSON riêng theo `failed_vendors.jsonl` và dùng một `flag_file` mới bắt đầu ở vị trí 1.
+
+---
+
+## PHIÊN DÀI VÀ CHẠY BÙ TỰ ĐỘNG TRÊN LINUX HOẶC WSL
+
+`durable_crawler.py` dùng cơ chế khóa tệp của Linux và có thể chạy trong WSL. Để bắt đầu phiên dài trên máy cá nhân, hoàn tất bước đăng nhập trong cùng môi trường. Sao chép cấu hình thành `config/crawler_config_durable.json`, đặt `flag_file` thành một đường dẫn mới như `data/progress/durable_local_flag.json`, giữ `resume: true` và `test_mode: false`.
+
+```bash
+./.venv/bin/python durable_crawler.py \
+  --config config/crawler_config_durable.json \
+  --state data/progress/durable_local.json \
+  --target 1000 --from-index 1 --through 1000 --supervise
+```
+
+Ví dụ trên cần ít nhất 1.000 vendor hợp lệ. Với danh sách ngắn hơn, giảm `--target` và `--through` theo số vendor hợp lệ. `--target` đặt phạm vi quản lý của tệp trạng thái. `--from-index` và `--through` chọn các vị trí xử lý trong lần chạy.
+
+- Sau một vòng vẫn gặp lỗi tạm thời, quán được đưa vào hàng `retry` và tự chạy bù khi đến giờ. Tệp `--state` lưu trạng thái từng quán và thời điểm được thử tiếp. Cờ theo quán nằm trong thư mục cùng tên với đuôi `.flags`. Ví dụ, `durable_local.json` đi cùng thư mục `durable_local.flags/`.
+- Từ sau lượt lỗi thứ 12, crawler chờ ít nhất **20 phút** trước lượt tiếp theo. Khi 429 hoặc 503 kéo dài, crawler lưu mốc nghỉ của gateway và chỉ thử lại quán đang dùng để kiểm tra kết nối. Nếu `Retry-After` dài hơn, crawler chờ theo yêu cầu máy chủ.
+- Crawler thử tối đa **20 lượt cho một quán**, tính cả lượt đầu. Đến giới hạn, tệp trạng thái ghi `retry_limit_reached: true`. Quán có ảnh đã lưu được chốt `done`. Quán có 0 ảnh đã lưu được chốt `empty`. Có thể đọc `reason` để biết lỗi cuối của quán.
+- Chạy lại cùng lệnh để tiếp tục phiên. Giữ cùng danh sách vendor, cấu hình ảnh, đường dẫn đầu ra và tệp trạng thái. Nếu cần thử lại một quán còn trong hàng chờ, đặt cả `--from-index` và `--through` bằng vị trí quán trong danh sách, rồi giữ nguyên `--target` và `--state`.
+- `--supervise` tự mở lại tiến trình sau một số lỗi trong khi máy vẫn hoạt động. Khi crawler báo cần xác minh Google, hoàn tất xác minh rồi khởi động trực tiếp với `--resume-after-review`. Với một phiên Cloud đã có tiến độ, dùng đúng `--profile-dir` và `--lock-file` của phiên. Nếu khởi tạo từ cờ chính có tiến độ, dùng `--history` để nhập các tệp lịch sử đã xác thực.
 
 ---
 
