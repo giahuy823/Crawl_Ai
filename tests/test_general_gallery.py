@@ -34,14 +34,27 @@ class GeneralGalleryTests(IsolatedAsyncioTestCase):
     async def run_gallery(self, media, *, title="Fixture Restaurant", caption=None, menu="", before=""):
         caption = caption or f"Photos of {title}"
         script = self.build_js_code(enable_menu=bool(menu), max_general_images=35)
+        menu_tabs = f'''
+            <div role="tablist">
+                <button role="tab" aria-label="Overview of {title}" aria-selected="false"
+                    onclick="document.querySelector('#hero').hidden = false; document.querySelector('#menu-panel').hidden = true">
+                    Overview
+                </button>
+                <button role="tab" aria-selected="true">Menu</button>
+            </div>
+        ''' if menu else ''
         await self.page.set_content(f'''
             <main role="main" aria-label="{title}">
                 <h1>{title}</h1>
-                <button aria-label="Photo of {title}" onclick="document.querySelector('#album').hidden = false">
+                {menu_tabs}
+                <button id="hero" {'hidden' if menu else ''} aria-label="Photo of {title}"
+                    onclick="document.querySelector('#album').hidden = false">
                     See photos
                 </button>
                 <div style="height: 160px; overflow-y: auto">{self.photo('other-place')}</div>
-                {menu}
+                <div id="menu-panel">
+                    {menu}
+                </div>
             </main>
             <div id="album" role="dialog" aria-label="{caption}" hidden>
                 <div id="feed" role="feed" style="height: 200px; width: 400px; overflow-y: auto">
@@ -64,6 +77,7 @@ class GeneralGalleryTests(IsolatedAsyncioTestCase):
         menu_start = ''.join(self.photo(f'menu-page-{index}') for index in range(4))
         menu_remaining = ''.join(self.photo(f'menu-page-{index}') for index in range(4, 12))
         result = await self.run_gallery(photos, menu=f'''
+            <button role="tab" aria-label="Overview" aria-selected="true">Overview</button>
             <h2>Menu</h2>
             <div id="menu" class="cRLbXd" style="height: 120px; width: 420px; overflow-x: auto; white-space: nowrap">
                 {menu_start}

@@ -717,18 +717,21 @@ def build_js_code(
         if (openedGallery) return openedGallery;
 
         if (clickedMenuTab) {{
-            const overview = Array.from(findPlacePanel()?.querySelectorAll('[role="tab"]') || [])
-                .find(el => isVisible(el) && ['overview', 'tổng quan'].includes(controlLabel(el)));
+            const tabs = Array.from(findPlacePanel()?.querySelectorAll('[role="tab"]') || []).filter(isVisible);
+            const overview = tabs.find(el => [
+                `overview of ${{ownerName}}`, `tổng quan về ${{ownerName}}`, `tổng quan của ${{ownerName}}`
+            ].includes(normalizeLabel(el.getAttribute('aria-label')))) || tabs.find(el =>
+                el.getAttribute('aria-selected') !== 'true' && ['overview', 'tổng quan'].includes(controlLabel(el)));
             overview?.click();
         }}
 
         const findHero = () => {{
             const place = findPlacePanel();
             if (!place) return null;
-            const controls = Array.from(place.querySelectorAll('button,div.AeaXub'));
+            const controls = Array.from(place.querySelectorAll('button'));
             return controls.find(el => isVisible(el) && photoOwner(el) === ownerName) ||
                 controls.find(el => isVisible(el) && !el.closest('.Ymd7jc[role="link"][aria-label]') &&
-                    !photoOwner(el) && (el.matches('button.aoRNLd,button[jsaction*="heroHeaderImage"],button.zEjzpe,div.AeaXub') ||
+                    !photoOwner(el) && (el.matches('button.aoRNLd,button[jsaction*="heroHeaderImage"],button.zEjzpe') ||
                         /^(see photos|xem ảnh)\\b/u.test(controlLabel(el))));
         }};
         const findInlineAllTab = () => {{
