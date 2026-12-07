@@ -1,0 +1,467 @@
+"""Resume interrupted vendor runs and persist cooldowns on the Cloud workspace."""
+
+import argparse
+import asyncio
+from contextlib import AsyncExitStack
+import fcntl
+from hashlib import file_digest
+import json
+import os
+from pathlib import Path
+import random
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+from tempfile import NamedTemporaryFile
+import time
+
+from crawl4ai import AsyncWebCrawler
+
+import json_crawler as batch
+from crawl_images import _indexed_image_exists, create_browser_config, create_image_http_client
+from crawler_retry import CrawlFailure, RetryPolicy, VendorAttempt, record_vendor_failure
+
+
+OUTAGE_DELAYS = (300, 900, 1800, 3600)
+RESTART_DELAY = 60
+MAX_VENDOR_TRIES = 20
+LATE_RETRY_START = 12
+LATE_RETRY_DELAY = 20 * 60
+
+
+def read_rows(path):
+    with open(path, encoding="utf-8") as handle:
+        return [json.loads(line) for line in handle if line.strip()]
+
+
+def work_identity(config, target):
+    with open(config["input_json"], "rb") as handle:
+        digest = file_digest(handle, "sha256").hexdigest()
+    settings = {key: config[key] for key in (
+        "enable_menu", "enable_general", "max_general_images", "menu_resolution",
+        "general_resolution", "image_format", "compress_images", "menu_jpeg_quality",
+        "general_jpeg_quality", "skip_empty_vendor",
+    )}
+    return {
+        "input_sha256": digest, "target": target,
+        "output": os.path.abspath(config["output_dir"]),
+        "checkpoint": os.path.abspath(config["flag_file"]), "settings": settings,
+    }
+
+
+def remove_empty_vendor_output(root, directory, vendor):
+    """Remove a vendor directory that contains only crawler metadata."""
+    directory = Path(directory)
+    root = Path(root)
+    if directory.parent != root or directory.is_symlink() or not directory.is_dir():
+        return False
+
+    for child in directory.iterdir():
+        if child.is_symlink():
+            return False
+        if child.name == "vendor_info.json" and child.is_file():
+            summary = json.loads(child.read_text(encoding="utf-8"))
+            if not isinstance(summary, dict) or (
+                str(summary.get("stt")) != str(vendor["stt"]) or summary.get("target_url") != vendor["url"]
+            ):
+                return False
+        elif child.name in ("general", "menu") and child.is_dir():
+            if any(
+                entry.name != f"{child.name}_images_info.json" or entry.is_symlink() or not entry.is_file()
+                for entry in child.iterdir()
+            ):
+                return False
+        else:
+            return False
+
+    shutil.rmtree(directory)
+    return True
+
+
+class Ledger:
+    def __init__(self, path, config, target, history, logger):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.flags = self.path.with_suffix(".flags")
+        self.main_flag = config["flag_file"]
+        self.config = config
+        identity = work_identity(config, target)
+        if self.path.exists():
+            self.data = json.loads(self.path.read_text(encoding="utf-8"))
+            if self.data["identity"] != identity:
+                raise ValueError("Danh sách vendor hoặc cấu hình ảnh khác với phiên đã lưu.")
+            if not self.flags.is_dir():
+                raise ValueError("Thiếu thư mục cờ riêng của phiên đã lưu.")
+            legacy = batch.load_flag(self.main_flag)["current_index"]
+            if min(legacy, target + 1) > self.frontier():
+                raise ValueError("Checkpoint chính đã tiến xa hơn trạng thái này. Đối chiếu trước khi chạy lại.")
+            return
+        if self.flags.exists() and any(self.flags.iterdir()):
+            raise ValueError("Thiếu trạng thái phiên trong khi vẫn có các cờ riêng.")
+
+        source, _ = batch.load_and_validate_vendors(config["input_json"], logger)
+        if len(source) < target:
+            raise ValueError(f"Chỉ có {len(source)} vendor hợp lệ, cần {target}.")
+        original = batch.load_flag(self.main_flag)
+        frontier = original["current_index"]
+        imported = {}
+        for path in history:
+            for item in read_rows(path):
+                index = item.get("index")
+                if item.get("event") != "finished" or not isinstance(index, int) or not 1 <= index <= target:
+                    continue
+                if index >= frontier or str(item["stt"]) != str(source[index - 1]["stt"]):
+                    raise ValueError(f"Lịch sử không khớp checkpoint hoặc STT tại vị trí {index}.")
+                imported[index] = item
+        if any(index not in imported for index in range(1, min(frontier, target + 1))):
+            raise ValueError("Thiếu kết quả xác thực cho một số vendor trước checkpoint. Bổ sung --history để tránh cào lại.")
+
+        self.flags.mkdir(exist_ok=True)
+        rows = []
+        for index, vendor in enumerate(source[:target], 1):
+            item = imported.get(index)
+            status, reason, tries = "pending", None, 0
+            if item:
+                status = "empty" if item.get("empty") else "done" if item.get("success") else "retry"
+                reason = item.get("error")
+                tries = item.get("retry_count", 0) + 1
+            rows.append({
+                "index": index, "vendor": vendor, "status": status, "reason": reason,
+                "attempts": 0, "tries": tries, "rounds": 0, "eligible_at": 0.0,
+            })
+        self.data = {"identity": identity, "rows": rows, "blocked_until": 0.0,
+                     "outage_level": 0, "probe_index": None, "review": None, "since_batch_pause": 0}
+        if frontier <= target and (original["current_menu_done"] or original["current_general_done"]):
+            if str(original["current_stt"]) != str(source[frontier - 1]["stt"]):
+                raise ValueError("STT của checkpoint hiện tại khác danh sách đầu vào.")
+            batch.save_flag(str(self.flag_path(rows[frontier - 1])), original)
+        self.save()
+
+    def save(self):
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+            try:
+                json.dump(self.data, handle, ensure_ascii=False, separators=(",", ":"))
+                handle.flush()
+                os.fsync(handle.fileno())
+                handle.close()
+                os.replace(temporary, self.path)
+                fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            finally:
+                temporary.unlink(missing_ok=True)
+
+    def flag_path(self, row):
+        return self.flags / f"vendor-{row['index']}.json"
+
+    def flag_for(self, row):
+        flag = batch.load_flag(str(self.flag_path(row)))
+        flag.update(current_index=row["index"], current_stt=row["vendor"]["stt"])
+        return flag
+
+    def frontier(self):
+        return next((row["index"] for row in self.data["rows"] if row["status"] == "pending"), len(self.data["rows"]) + 1)
+
+    def update_main_flag(self):
+        row = next((row for row in self.data["rows"] if row["status"] == "pending"), None)
+        flag = self.flag_for(row) if row else {
+            "current_index": len(self.data["rows"]) + 1, "current_stt": None,
+            "current_menu_done": False, "current_general_done": False,
+        }
+        previous = batch.load_flag(self.main_flag)
+        if previous["current_index"] <= flag["current_index"] and previous != flag:
+            batch.save_flag(self.main_flag, flag)
+
+    def choose(self, start, stop, single_pass):
+        probe = self.data["probe_index"]
+        eligible = []
+        for row in self.data["rows"][start - 1:stop]:
+            if row["status"] not in ("pending", "retry"):
+                continue
+            if single_pass and row["status"] == "retry" and not row["attempts"]:
+                continue
+            if probe and row["index"] != probe:
+                continue
+            eligible.append(row)
+        now = time.time()
+        return min(eligible, key=lambda row: (
+            not row["attempts"], row["status"] == "retry", max(0, row["eligible_at"] - now), row["index"],
+        ), default=None)
+
+    def started(self, row):
+        row["attempts"] += 1
+        row["tries"] += 1
+        self.save()
+
+    def batch_pause(self, now):
+        limit = self.config["batch_pause_every"]
+        if limit <= 0:
+            return
+        self.data["since_batch_pause"] = self.data.get("since_batch_pause", 0) + 1
+        if self.data["since_batch_pause"] >= limit:
+            delay = max(0, self.config["batch_pause_sec"]) + random.uniform(
+                0, max(0, self.config["batch_pause_jitter_sec"])
+            )
+            self.data["blocked_until"] = max(self.data["blocked_until"], now + delay)
+            self.data["since_batch_pause"] = 0
+
+    def success(self, row, empty):
+        row.update(status="empty" if empty else "done", eligible_at=0.0, reason=None, attempts=0, last_status=None)
+        # Only a successful probe ends a recorded gateway outage.
+        if self.data["probe_index"] == row["index"]:
+            self.data.update(outage_level=0, probe_index=None, blocked_until=0.0)
+        self.batch_pause(time.time())
+        self.save()
+
+    def finish_at_retry_limit(self, row, logger):
+        vendor = row["vendor"]
+        output = Path(batch.resolve_vendor_dir(self.config["output_dir"], vendor))
+        has_image = any(
+            _indexed_image_exists({"file_name": path.name}, str(path.parent))
+            for group in ("menu", "general")
+            for path in (output / group).rglob("*")
+            if path.is_file() and path.suffix.lower() != ".json"
+        )
+        row.update(
+            status="done" if has_image else "empty",
+            retry_limit_reached=True,
+            reason=row.get("reason") or "Đã đạt giới hạn lượt thử của vendor.",
+            attempts=0,
+            eligible_at=0.0,
+        )
+        if self.data["probe_index"] == row["index"]:
+            # Release this vendor without shortening the persisted gateway cooldown.
+            self.data["probe_index"] = None
+        self.save()
+        if not has_image:
+            try:
+                if remove_empty_vendor_output(self.config["output_dir"], output, vendor):
+                    logger.log(f"[DURABLE] Đã xóa thư mục 0 ảnh của vendor {vendor['stt']}.")
+            except (OSError, ValueError) as exc:
+                logger.log(f"[DURABLE] Chưa xóa được thư mục 0 ảnh của vendor {vendor['stt']}: {exc}.")
+        result = "giữ ảnh đã lưu" if has_image else "0 ảnh"
+        logger.log(f"[DURABLE] Vendor {vendor['stt']} đã xử lý ({result}) sau {row['tries']} lượt thử.")
+
+    def failed(self, row, failure, policy, exhausted):
+        now = time.time()
+        upstream = failure.status in (429, 503)
+        late_delay = LATE_RETRY_DELAY if row["tries"] >= LATE_RETRY_START else 0
+        server_deadline = now + max(0.0, failure.retry_after - time.monotonic())
+        if failure.retry_after:
+            self.data["blocked_until"] = max(self.data["blocked_until"], server_deadline)
+        row["reason"] = failure.reason
+        row["last_status"] = failure.status
+        if failure.stop_batch:
+            row.update(status="manual", attempts=0)
+            self.data["review"] = row["index"]
+        elif not failure.retryable:
+            row.update(status="manual", attempts=0)
+            if self.data["probe_index"] == row["index"]:
+                self.data["probe_index"] = None
+        elif not exhausted:
+            wait = late_delay or policy.delay_for(
+                row["attempts"] - 1, failure.retry_after, rate_limited=failure.status == 429,
+            )
+            row["eligible_at"] = max(server_deadline, now + wait)
+        else:
+            row["rounds"] += 1
+            level = self.data["outage_level"] if upstream else row["rounds"] - 1
+            wait = late_delay or (
+                OUTAGE_DELAYS[min(level, len(OUTAGE_DELAYS) - 1)] + random.uniform(0, policy.jitter)
+            )
+            row.update(status="retry", attempts=0, eligible_at=max(server_deadline, now + wait))
+            if upstream:
+                self.data.update(outage_level=level + 1, probe_index=row["index"],
+                                 blocked_until=max(self.data["blocked_until"], row["eligible_at"]))
+            elif self.data["probe_index"] == row["index"]:
+                self.data["probe_index"] = None
+        if exhausted or not failure.retryable:
+            self.batch_pause(now)
+        self.save()
+
+    def summary(self):
+        return {status: sum(row["status"] == status for row in self.data["rows"])
+                for status in ("done", "empty", "pending", "retry", "manual")}
+
+
+async def run(ledger, config, logger, args):
+    if ledger.data["review"] and args.resume_after_review:
+        row = ledger.data["rows"][ledger.data["review"] - 1]
+        row.update(status="retry", eligible_at=0.0)
+        ledger.data["review"] = None
+        ledger.save()
+    if not ledger.data["review"]:
+        for row in ledger.data["rows"][args.from_index - 1:args.through]:
+            if row["status"] in ("pending", "retry", "manual") and row["tries"] >= MAX_VENDOR_TRIES:
+                ledger.finish_at_retry_limit(row, logger)
+    ledger.update_main_flag()
+    policy = RetryPolicy.from_config(config)
+    single_attempt = {**config, "max_retries": 0, "download_concurrency": 1,
+                      "delay_between_images_sec": max(1.0, config["delay_between_images_sec"])}
+    browser = create_browser_config(profile_dir=args.profile_dir, headless=True, verbose=False)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        browser.debugging_port = probe.getsockname()[1]
+    browser.host = "127.0.0.1"
+    stack = AsyncExitStack()
+    crawler = None
+    current = None
+    attempt = VendorAttempt()
+    async with create_image_http_client(1) as client:
+        try:
+            while not ledger.data["review"]:
+                row = ledger.choose(args.from_index, args.through, args.single_pass)
+                if row is None:
+                    break
+                idle = max(row["eligible_at"], ledger.data["blocked_until"]) - time.time()
+                if idle > 0:
+                    if idle >= 30 and crawler is not None:
+                        await batch._close_crawler_safely(stack, args.profile_dir, logger)
+                        crawler = None
+                    logger.log(f"[DURABLE] Chờ {idle:.1f}s trước vendor {row['vendor']['stt']}.")
+                    if args.single_pass and idle >= OUTAGE_DELAYS[0] - 1:
+                        break
+                    await asyncio.sleep(idle)
+                    continue
+                if current is not row:
+                    current, attempt = row, VendorAttempt()
+                flag = ledger.flag_for(row)
+                vendor = row["vendor"]
+                vendor_dir = batch.resolve_vendor_dir(config["output_dir"], vendor)
+                complete = all(not config[f"enable_{group}"] or flag[f"current_{group}_done"]
+                               for group in ("menu", "general"))
+                if complete:
+                    ledger.success(row, empty=not os.path.isfile(os.path.join(vendor_dir, "vendor_info.json")))
+                    ledger.update_main_flag()
+                    continue
+                if row["attempts"] > policy.max_retries:
+                    # A process stopped during the last permitted attempt.
+                    failure = CrawlFailure(
+                        "Gián đoạn trong lượt thử cuối", "interrupted", retryable=True,
+                        status=row.get("last_status"),
+                    )
+                    ledger.failed(row, failure, policy, exhausted=True)
+                    ledger.update_main_flag()
+                    continue
+                if crawler is None:
+                    crawler = await stack.enter_async_context(AsyncWebCrawler(config=browser))
+                ledger.started(row)
+                logger.log(f"[DURABLE] Vendor {vendor['stt']} {row['index']}/{args.through}, lượt {row['attempts']}.")
+                ok, menu, general, empty, error, _, _, _ = await batch._process_vendor_with_retry(
+                    crawler, client, vendor, flag, str(ledger.flag_path(row)), f"[{row['index']}/{args.through}]",
+                    vendor_dir, single_attempt, logger, attempt_state=attempt,
+                )
+                if ok:
+                    ledger.success(row, empty)
+                    ledger.update_main_flag()
+                    logger.log(f"[DURABLE] Vendor {vendor['stt']} hoàn tất (Menu +{menu}, General +{general}, 0 ảnh={empty}).")
+                    delay = config["empty_vendor_delay_sec"] if empty else (
+                        config["delay_between_vendors_sec"] + random.uniform(0, config["delay_jitter_sec"])
+                    )
+                    await asyncio.sleep(max(0, delay))
+                else:
+                    failure = attempt.failure or CrawlFailure(error or "Không có kết quả", "scrape_error")
+                    capped = row["tries"] >= MAX_VENDOR_TRIES
+                    exhausted = row["attempts"] > policy.max_retries or capped
+                    ledger.failed(row, failure, policy, exhausted)
+                    if exhausted or not failure.retryable or failure.stop_batch:
+                        record_vendor_failure(logger.log_file, vendor, failure.reason, min(row["tries"] - 1, policy.max_retries))
+                    if capped and not failure.stop_batch:
+                        ledger.finish_at_retry_limit(row, logger)
+                    if exhausted:
+                        current = None
+                    if failure.error_type in ("browser_hang", "timeout") and attempt.payload is None:
+                        await batch._close_crawler_safely(stack, args.profile_dir, logger)
+                        crawler = None
+                    if failure.stop_batch:
+                        logger.log(f"[DURABLE] Vendor {vendor['stt']} cần xác minh: {failure.reason}.")
+                ledger.update_main_flag()
+        except asyncio.CancelledError:
+            logger.log("[DURABLE] Đã nhận yêu cầu dừng. Tiến độ nằm trong trạng thái phiên.")
+            return 130
+        finally:
+            await batch._close_crawler_safely(stack, args.profile_dir, logger)
+    logger.log(f"[DURABLE] {json.dumps(ledger.summary(), ensure_ascii=False)}")
+    if ledger.data["blocked_until"] > time.time():
+        logger.log(f"[DURABLE] Mốc gửi request kế tiếp đã lưu: {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(ledger.data['blocked_until']))}.")
+    return 2 if ledger.data["review"] else 0
+
+
+def supervise():
+    command = [sys.executable, "-u", __file__, *(arg for arg in sys.argv[1:] if arg != "--supervise")]
+    child = None
+    stopping = False
+
+    def stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+        if child is not None and child.poll() is None:
+            child.send_signal(signal.SIGINT)
+
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+    while not stopping:
+        child = subprocess.Popen(command, start_new_session=True)
+        code = child.wait()
+        if stopping or code not in (75, -9, -11):
+            return 130 if stopping else code
+        print(f"[SUPERVISOR] Tiến trình thoát mã {code}. Thử mở lại sau {RESTART_DELAY}s.", flush=True)
+        deadline = time.monotonic() + RESTART_DELAY
+        while not stopping and time.monotonic() < deadline:
+            time.sleep(min(1.0, max(0, deadline - time.monotonic())))
+    return 130
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", default=batch.DEFAULT_CONFIG_PATH)
+    parser.add_argument("--state", default="data/progress/durable_state.json")
+    parser.add_argument("--lock-file", default="data/progress/durable.lock")
+    parser.add_argument("--profile-dir", default=batch.PROFILE_DIR)
+    parser.add_argument("--target", type=int, default=1000)
+    parser.add_argument("--from-index", type=int, default=1)
+    parser.add_argument("--through", type=int, required=True)
+    parser.add_argument("--history", action="append", default=[])
+    parser.add_argument("--single-pass", action="store_true")
+    parser.add_argument("--resume-after-review", action="store_true")
+    parser.add_argument("--supervise", action="store_true")
+    args = parser.parse_args()
+    if not 1 <= args.from_index <= args.through <= args.target:
+        parser.error("Cần có 1 <= --from-index <= --through <= --target.")
+    if args.resume_after_review and (args.supervise or args.single_pass):
+        parser.error("--resume-after-review cần một lần khởi động trực tiếp, sau khi người dùng xác minh.")
+    if args.supervise:
+        return supervise()
+    if not os.path.isfile(os.path.join(args.profile_dir, ".activated")):
+        parser.error("Profile Chrome chưa kích hoạt.")
+    config = batch.load_config(args.config)
+    if not config["resume"] or config["test_mode"] or not (config["enable_menu"] or config["enable_general"]):
+        parser.error("Cấu hình cần bật resume, tắt test_mode và bật ít nhất một nhóm ảnh.")
+    lock_path = Path(args.lock_file)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            parser.error("Đang có một tiến trình crawler giữ khóa.")
+        logger = batch.CrawlLogger(config["log_file"], overwrite=False)
+        try:
+            ledger = Ledger(args.state, config, args.target, args.history, logger)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            parser.error(str(exc))
+        try:
+            return asyncio.run(run(ledger, config, logger, args))
+        except KeyboardInterrupt:
+            return 130
+        except Exception as exc:
+            logger.log(f"[DURABLE] Tiến trình dừng do lỗi: {exc}.")
+            return 75
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

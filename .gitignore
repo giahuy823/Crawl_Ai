@@ -1,0 +1,34 @@
+# Crawler data, browser sessions and run state
+/output/
+/output_*/
+/downloaded_images/
+/audit_output/
+/chrome_profile/
+/data/logs/
+/data/progress/
+
+# Generated audits, reports and exports
+/audit/
+/audits/
+/report/
+/reports/
+/exports/
+*.log
+*.docx
+*.xlsx
+*.pdf
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+*.rar
+
+# Local settings and caches
+.env
+*.env
+!.env.example
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/

@@ -13,12 +13,17 @@ import httpx
 from crawl4ai import AsyncWebCrawler
 
 from crawl_images import (
-    DEFAULT_HEADERS,
     FLAG_FILE,
     PROFILE_DIR,
     crawl_single_vendor,
     create_browser_config,
+    create_image_http_client,
     sanitize_vendor_name,
+)
+from crawler_http_diagnostics import HttpDiagnostics
+from crawler_retry import (
+    MAX_RETRIES, RETRY_DELAY, RETRY_JITTER, CrawlFailure, RetryPolicy, VendorAttempt,
+    connection_failure, record_vendor_failure,
 )
 
 DEFAULT_CONFIG_PATH = "config/crawler_config.json"
@@ -45,8 +50,9 @@ DEFAULT_CONFIG = {
     "compress_images": True,
     "menu_jpeg_quality": 85,
     "general_jpeg_quality": 82,
-    "max_retries": 3,
-    "backoff_base_sec": 5.0,
+    "max_retries": MAX_RETRIES,
+    "backoff_base_sec": RETRY_DELAY,
+    "retry_jitter_sec": RETRY_JITTER,
     "page_timeout_ms": 60000,
     "download_timeout_sec": 25.0,
     "enable_menu": True,
@@ -56,6 +62,7 @@ DEFAULT_CONFIG = {
     "popup_log": False,
     "resume": True,
     "consecutive_failure_limit": 5,
+    "consecutive_failure_cooldown_sec": 300,
 }
 
 
@@ -217,21 +224,23 @@ def _default_flag_state() -> dict:
 
 def load_flag(flag_file: str) -> dict:
     """Đọc file cờ checkpoint gọn nhẹ; nếu không tồn tại sẽ chạy lại từ đầu."""
-    if not os.path.exists(flag_file):
-        return _default_flag_state()
     try:
         with open(flag_file, "r", encoding="utf-8") as f:
             data = json.load(f)
-        if isinstance(data, dict):
-            return {
-                "current_index": max(1, int(data.get("current_index", 1))),
-                "current_stt": data.get("current_stt"),
-                "current_menu_done": bool(data.get("current_menu_done", False)),
-                "current_general_done": bool(data.get("current_general_done", False)),
-            }
-    except Exception:
-        pass
-    return _default_flag_state()
+    except FileNotFoundError:
+        return _default_flag_state()
+    try:
+        index = int(data["current_index"])
+        if index < 1:
+            raise ValueError
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Vị trí checkpoint không hợp lệ") from exc
+    return {
+        "current_index": index,
+        "current_stt": data.get("current_stt"),
+        "current_menu_done": bool(data.get("current_menu_done", False)),
+        "current_general_done": bool(data.get("current_general_done", False)),
+    }
 
 
 def save_flag(flag_file: str, flag_state: dict) -> None:
@@ -249,6 +258,17 @@ def save_flag(flag_file: str, flag_state: dict) -> None:
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
     os.replace(tmp_path, flag_file)
+
+
+def save_retry_flag(flag_file: str, flag_state: dict) -> str:
+    stem, extension = os.path.splitext(flag_file)
+    extension = extension or ".json"
+    retry_stem = f"{stem}-retry-from-{flag_state['current_index']}"
+    retry_file = retry_stem + extension
+    if os.path.exists(retry_file):
+        retry_file = f"{retry_stem}-{time.time_ns()}{extension}"
+    save_flag(retry_file, flag_state)
+    return retry_file
 
 
 def resolve_vendor_dir(output_dir: str, vendor: dict) -> str:
@@ -317,33 +337,28 @@ async def _process_vendor_with_retry(
     config: dict,
     logger: CrawlLogger,
     restart_browser_cb: Callable[[], Awaitable[AsyncWebCrawler]] | None = None,
-) -> tuple[bool, int, int, bool, str | None, str | None]:
-    """Chạy cào một vendor kèm retry + exponential backoff cho lỗi tạm thời."""
-    max_retries = max(0, int(config["max_retries"]))
-    backoff_base = float(config["backoff_base_sec"])
+    attempt_state: VendorAttempt | None = None,
+) -> tuple[bool, int, int, bool, str | None, str | None, int, float]:
+    """Share one bounded retry budget across navigation and image downloads."""
+    policy = RetryPolicy.from_config(config)
     enable_menu = bool(config["enable_menu"])
     enable_general = bool(config["enable_general"])
     vendor_hard_timeout = max(
         120.0,
         (int(config["page_timeout_ms"]) / 1000.0) + float(config["download_timeout_sec"]) * 4 + 90.0,
     )
-
     active_crawler = crawler
-    vendor_succeeded = False
-    vendor_skipped_empty = False
-    last_error = None
-    circuit_trip_reason = None
-    vendor_menu_saved = 0
-    vendor_general_saved = 0
+    state = attempt_state if attempt_state is not None else VendorAttempt()
+    menu_saved = general_saved = retries_used = 0
+    label = f"{prefix} [Vendor {vendor['stt']}] {vendor['title']}"
+    if not (enable_menu and not flag_state["current_menu_done"] or enable_general and not flag_state["current_general_done"]):
+        return True, 0, 0, False, None, None, 0, 0.0
 
-    for attempt in range(max_retries + 1):
+    for attempt_index in range(policy.max_retries + 1):
         cur_menu = enable_menu and not flag_state["current_menu_done"]
         cur_general = enable_general and not flag_state["current_general_done"]
-        if not cur_menu and not cur_general:
-            vendor_succeeded = True
-            last_error = None
-            break
-
+        state.failure = None
+        logger.log(f"{label} ATTEMPT {attempt_index + 1}/{policy.max_retries + 1}", console=False)
         try:
             res = await asyncio.wait_for(
                 crawl_single_vendor(
@@ -369,89 +384,63 @@ async def _process_vendor_with_retry(
                     delay_between_images_sec=float(config["delay_between_images_sec"]),
                     vendor_metadata=vendor,
                     verbose=False,
+                    attempt=state,
+                    diagnostics=HttpDiagnostics.beside_log(logger.log_file, vendor["stt"], attempt_index + 1),
                 ),
                 timeout=vendor_hard_timeout,
             )
-        except asyncio.TimeoutError:
-            res = {
-                "success": False,
-                "error": f"Quá thời gian xử lý vendor ({vendor_hard_timeout:.0f}s) - tự cắt chống treo",
-                "error_type": "browser_hang",
-            }
-        except Exception as e:
-            res = {
-                "success": False,
-                "error": str(e),
-                "error_type": "unexpected_error",
-            }
+        except TimeoutError:
+            res = {}
+            state.failure = CrawlFailure(
+                f"Quá thời gian xử lý vendor ({vendor_hard_timeout:.0f}s)", "browser_hang", retryable=True
+            )
+        except Exception as exc:
+            res = {}
+            state.failure = connection_failure(str(exc) or type(exc).__name__)
 
-        if res.get("block_reason") or res.get("error_type") == "blocked":
-            circuit_trip_reason = res.get("block_reason") or res.get("error") or "Google chặn truy cập"
-            last_error = circuit_trip_reason
-            if cur_menu and res.get("menu_errors", 0) == 0 and res.get("menu_saved_this_run", 0) > 0:
+        menu_saved += res.get("menu_saved_this_run", 0)
+        general_saved += res.get("general_saved_this_run", 0)
+        if res.get("vendor_dir") or res.get("success"):
+            if cur_menu and res.get("menu_errors") == 0:
                 flag_state["current_menu_done"] = True
-                vendor_menu_saved = res.get("menu_saved_this_run", 0)
-                save_flag(flag_file, flag_state)
-            logger.log(f"{prefix} BLOCKED: {circuit_trip_reason}", console=False)
-            break
-
+            if cur_general and res.get("general_errors") == 0:
+                flag_state["current_general_done"] = True
+            save_flag(flag_file, flag_state)
         if res.get("success"):
-            if res.get("skipped_empty"):
-                if cur_menu:
-                    flag_state["current_menu_done"] = True
-                if cur_general:
-                    flag_state["current_general_done"] = True
-                vendor_skipped_empty = True
-                vendor_succeeded = True
-                last_error = None
-                logger.log(f"{prefix} SKIPPED EMPTY (0 ảnh - không tạo thư mục)", console=False)
-                break
+            logger.log(f"{label} Hoàn tất sau {retries_used} retry", console=False)
+            return True, menu_saved, general_saved, bool(res.get("skipped_empty")), None, None, retries_used, 0.0
 
-            part_failed = False
-            if cur_menu:
-                if res.get("menu_errors", 0) == 0:
-                    flag_state["current_menu_done"] = True
-                else:
-                    part_failed = True
-                vendor_menu_saved = res.get("menu_saved_this_run", 0)
-                logger.log(f"{prefix} MENU: {vendor_menu_saved} images saved", console=False)
+        failure = state.failure or CrawlFailure(
+            res.get("error") or "Lỗi không xác định", res.get("error_type") or "scrape_error"
+        )
+        state.failure = failure
+        reason = failure.reason
+        if res.get("menu_errors") or res.get("general_errors"):
+            reason += f" (ảnh lỗi/chưa tải: Menu={res.get('menu_errors', 0)}, General={res.get('general_errors', 0)})"
+        logger.log(f"{label} ERROR: {reason}", console=False)
+        if failure.stop_batch:
+            return False, menu_saved, general_saved, False, reason, reason, retries_used, 0.0
 
-            if cur_general:
-                if res.get("general_errors", 0) == 0:
-                    flag_state["current_general_done"] = True
-                else:
-                    part_failed = True
-                vendor_general_saved = res.get("general_saved_this_run", 0)
-                logger.log(f"{prefix} GENERAL: {vendor_general_saved} images saved", console=False)
-
-            if part_failed:
-                save_flag(flag_file, flag_state)
-                last_error = (
-                    f"Lỗi tải ảnh (menu_errors={res.get('menu_errors', 0)}, "
-                    f"general_errors={res.get('general_errors', 0)})"
-                )
+        if not failure.retryable or attempt_index == policy.max_retries:
+            if failure.retryable:
+                logger.log(f"{label} Đã hết {policy.max_retries} lần retry", console=False)
             else:
-                vendor_succeeded = True
-                last_error = None
-                break
-        else:
-            last_error = res.get("error") or "Lỗi không xác định"
+                logger.log(f"{label} Lỗi cố định, dừng retry", console=False)
+            cooldown = 0.0
+            if failure.status == 429 or failure.retry_after > time.monotonic():
+                delay = policy.delay_for(attempt_index, failure.retry_after, rate_limited=failure.status == 429)
+                cooldown = time.monotonic() + delay
+            return False, menu_saved, general_saved, False, reason, None, retries_used, cooldown
 
-        logger.log(f"{prefix} ERROR: {last_error}", console=False)
-
-        if attempt < max_retries:
-            if res.get("error_type") in ("browser_hang", "timeout") and restart_browser_cb is not None:
-                logger.log(f"{prefix} RESTART BROWSER: Đóng và mở lại Chrome mới do lỗi timeout/treo...", console=False)
-                logger.console(f"{prefix} Bị treo/timeout, đang khởi động lại Chrome và thử lại...")
-                try:
-                    active_crawler = await restart_browser_cb()
-                except Exception as restart_err:
-                    logger.log(f"{prefix} WARN: Không thể mở lại Chrome ngay ({restart_err})", console=False)
-            wait_sec = backoff_base * (2 ** attempt)
-            logger.log(f"{prefix} RETRY: {attempt + 1}/{max_retries} (chờ {wait_sec:.1f}s)", console=False)
-            await asyncio.sleep(wait_sec)
-
-    return vendor_succeeded, vendor_menu_saved, vendor_general_saved, vendor_skipped_empty, last_error, circuit_trip_reason
+        wait_sec = policy.delay_for(attempt_index, failure.retry_after, rate_limited=failure.status == 429)
+        logger.log(f"{label} Retry {attempt_index + 1}/{policy.max_retries} sau {wait_sec:.1f} giây")
+        await asyncio.sleep(wait_sec)
+        if failure.error_type in ("browser_hang", "timeout") and state.payload is None and restart_browser_cb is not None:
+            try:
+                active_crawler = await restart_browser_cb()
+            except Exception as restart_err:
+                logger.log(f"{label} WARN: Không thể mở lại Chrome ngay ({restart_err})", console=False)
+        retries_used += 1
 
 
 async def run_batch_crawler(config: dict, logger: CrawlLogger) -> int:
@@ -467,6 +456,9 @@ async def run_batch_crawler(config: dict, logger: CrawlLogger) -> int:
     enable_general = bool(config["enable_general"])
     resume = bool(config["resume"])
     consecutive_limit = max(1, int(config["consecutive_failure_limit"]))
+    failure_cooldown = max(0.0, float(config.get(
+        "consecutive_failure_cooldown_sec", DEFAULT_CONFIG["consecutive_failure_cooldown_sec"]
+    )))
 
     if not enable_menu and not enable_general:
         logger.log("[CẤU HÌNH] Cả enable_menu và enable_general đều đang tắt. Không có tác vụ để chạy.")
@@ -489,7 +481,11 @@ async def run_batch_crawler(config: dict, logger: CrawlLogger) -> int:
         logger.log(f"[LIMIT] Giới hạn tối đa {len(vendors)} vendor trong phiên này.")
 
     os.makedirs(output_dir, exist_ok=True)
-    flag_state = load_flag(flag_file) if resume else _default_flag_state()
+    try:
+        flag_state = load_flag(flag_file) if resume else _default_flag_state()
+    except (OSError, ValueError) as exc:
+        logger.log(f"[LỖI CHECKPOINT] {flag_file}: {exc}")
+        return 1
     start_index = max(1, int(flag_state["current_index"]))
 
     start_time = time.monotonic()
@@ -509,6 +505,7 @@ async def run_batch_crawler(config: dict, logger: CrawlLogger) -> int:
 
     total_run = len(vendors)
     consecutive_failures = 0
+    failure_streak_start = None
     browser_cfg = create_browser_config(profile_dir=PROFILE_DIR, headless=True, verbose=False)
 
     logger.log(
@@ -542,13 +539,13 @@ async def run_batch_crawler(config: dict, logger: CrawlLogger) -> int:
             ]
             processed_in_session = 0
             stopped_by_circuit_breaker = False
+            reopening_after_cooldown = False
 
-            async with httpx.AsyncClient(headers=DEFAULT_HEADERS) as http_client:
+            async with create_image_http_client(config["download_concurrency"]) as http_client:
                 for batch_idx, batch_indices in enumerate(pending_batches, 1):
                     batch_stack = AsyncExitStack()
+                    active_crawler = None
                     try:
-                        active_crawler = await batch_stack.enter_async_context(AsyncWebCrawler(config=browser_cfg))
-
                         async def _restart_browser() -> AsyncWebCrawler:
                             nonlocal active_crawler
                             await _close_crawler_safely(batch_stack, PROFILE_DIR, logger)
@@ -557,6 +554,12 @@ async def run_batch_crawler(config: dict, logger: CrawlLogger) -> int:
                             return active_crawler
 
                         for batch_pos, idx in enumerate(batch_indices, 1):
+                            if active_crawler is None:
+                                active_crawler = await batch_stack.enter_async_context(AsyncWebCrawler(config=browser_cfg))
+                                if reopening_after_cooldown:
+                                    logger.log(f"[RECOVERY] Đã mở lại Chrome, tiếp tục từ vendor {idx}/{total_run}.")
+                                    reopening_after_cooldown = False
+
                             vendor = vendors[idx - 1]
                             prefix = f"[{idx}/{total_run}]"
                             vendor_dir = resolve_vendor_dir(output_dir, vendor)
@@ -583,6 +586,8 @@ async def run_batch_crawler(config: dict, logger: CrawlLogger) -> int:
                                 vendor_skipped_empty,
                                 last_error,
                                 circuit_trip_reason,
+                                retries_used,
+                                next_request_after,
                             ) = await _process_vendor_with_retry(
                                 crawler=active_crawler,
                                 http_client=http_client,
@@ -601,6 +606,7 @@ async def run_batch_crawler(config: dict, logger: CrawlLogger) -> int:
                             processed_in_session += 1
 
                             if circuit_trip_reason:
+                                record_vendor_failure(logger.log_file, vendor, circuit_trip_reason, retries_used)
                                 stats["failed"] += 1
                                 stats["failed_vendors"].append({
                                     "stt": vendor["stt"],
@@ -629,15 +635,24 @@ async def run_batch_crawler(config: dict, logger: CrawlLogger) -> int:
                                     f"{vendor['title']}"
                                 )
                             else:
+                                failure_reason = last_error or "Lỗi không xác định"
+                                record_vendor_failure(logger.log_file, vendor, failure_reason, retries_used)
                                 stats["failed"] += 1
+                                if consecutive_failures == 0:
+                                    failure_streak_start = flag_state.copy()
                                 consecutive_failures += 1
                                 stats["failed_vendors"].append({
                                     "stt": vendor["stt"],
                                     "title": vendor["title"],
-                                    "reason": last_error or "Unknown error",
+                                    "reason": failure_reason,
                                 })
-                                logger.log(f"{prefix} FAILED: {last_error}", console=False)
-                                logger.console(f"{prefix} THẤT BẠI: {vendor['title']} | {last_error}")
+                                logger.log(
+                                    f"{prefix} [Vendor {vendor['stt']}] FAILED: {vendor['title']} | "
+                                    f"{failure_reason} | {retries_used} retry"
+                                )
+                                if consecutive_failures == consecutive_limit and failure_streak_start is not None:
+                                    retry_file = save_retry_flag(flag_file, failure_streak_start)
+                                    logger.log(f"[CHECKPOINT] Đã lưu cờ chạy bù từ đầu chuỗi lỗi tại {retry_file}.")
 
                             next_idx = idx + 1
                             flag_state = {
@@ -648,17 +663,26 @@ async def run_batch_crawler(config: dict, logger: CrawlLogger) -> int:
                             }
                             save_flag(flag_file, flag_state)
 
-                            if consecutive_failures >= consecutive_limit:
-                                cb_msg = f"{consecutive_failures} vendor liên tiếp thất bại"
-                                stats["circuit_breaker_reason"] = cb_msg
+                            is_last_in_run = next_idx > total_run
+                            if not is_last_in_run and consecutive_failures >= consecutive_limit:
+                                await _close_crawler_safely(batch_stack, PROFILE_DIR, logger)
+                                active_crawler = None
+                                pause_sec = max(failure_cooldown, next_request_after - time.monotonic())
+                                if batch_pos == len(batch_indices):
+                                    batch_pause = batch_pause_sec + random.uniform(0.0, batch_pause_jitter)
+                                    pause_sec = max(pause_sec, batch_pause)
                                 logger.log(
-                                    f"[CIRCUIT BREAKER] Tạm dừng do {cb_msg}. "
-                                    "Vui lòng kiểm tra mạng hoặc tài khoản trước khi tiếp tục."
+                                    f"[RECOVERY] {consecutive_failures} vendor liên tiếp thất bại. "
+                                    f"Đã đóng Chrome, nghỉ {pause_sec:.1f}s rồi tiếp tục từ vị trí {next_idx}/{total_run}."
                                 )
-                                stopped_by_circuit_breaker = True
-                                break
+                                await asyncio.sleep(pause_sec)
+                                consecutive_failures = 0
+                                reopening_after_cooldown = True
+                                continue
 
-                            is_last_in_run = (batch_idx == len(pending_batches)) and (batch_pos == len(batch_indices))
+                            if not is_last_in_run and (remaining := next_request_after - time.monotonic()) > 0:
+                                logger.log(f"{prefix} Chờ {remaining:.1f}s trước khi chuyển vendor để tôn trọng giới hạn tải.")
+                                await asyncio.sleep(remaining)
                             if not is_last_in_run and (batch_pos < len(batch_indices) or batch_pause_sec <= 0):
                                 if vendor_menu_saved == 0 and vendor_general_saved == 0:
                                     sleep_sec = max(0.0, float(config.get("empty_vendor_delay_sec", 2.0)))
@@ -674,7 +698,7 @@ async def run_batch_crawler(config: dict, logger: CrawlLogger) -> int:
                     if stopped_by_circuit_breaker:
                         break
 
-                    if batch_idx < len(pending_batches):
+                    if batch_idx < len(pending_batches) and not reopening_after_cooldown:
                         pause_sec = max(0.0, batch_pause_sec + random.uniform(0.0, batch_pause_jitter))
                         if pause_sec > 0:
                             logger.log(
@@ -749,7 +773,7 @@ def main() -> None:
     if args.no_popup:
         config["popup_log"] = False
 
-    logger = CrawlLogger(config["log_file"])
+    logger = CrawlLogger(config["log_file"], overwrite=False)
     exit_code = asyncio.run(run_batch_crawler(config, logger))
     raise SystemExit(exit_code)
 

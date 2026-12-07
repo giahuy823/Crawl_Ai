@@ -22,13 +22,15 @@
   "general_jpeg_quality": 82,
   "max_retries": 3,
   "backoff_base_sec": 5.0,
+  "retry_jitter_sec": 1.0,
   "page_timeout_ms": 60000,
   "download_timeout_sec": 25.0,
   "enable_menu": true,
   "enable_general": true,
-  "max_general_images": 25,
+  "max_general_images": 35,
   "skip_empty_vendor": true,
   "popup_log": true,
   "resume": true,
-  "consecutive_failure_limit": 5
+  "consecutive_failure_limit": 5,
+  "consecutive_failure_cooldown_sec": 300
 }
