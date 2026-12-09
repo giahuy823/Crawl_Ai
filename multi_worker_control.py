@@ -36,7 +36,14 @@ def atomic_json(path, data, *, indent=None):
             handle.flush()
             os.fsync(handle.fileno())
             handle.close()
-            os.replace(temporary, path)
+            for attempt in range(5):
+                try:
+                    os.replace(temporary, path)
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.02)
             sync_directory(path.parent)
         finally:
             temporary.unlink(missing_ok=True)
@@ -44,12 +51,37 @@ def atomic_json(path, data, *, indent=None):
 
 @contextmanager
 def exclusive_lock(path, *, blocking=False):
-    import fcntl
+    if os.name == "nt":
+        import msvcrt
 
-    with Path(path).open("a", encoding="utf-8") as handle:
-        flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
-        fcntl.flock(handle, flags)
-        yield handle
+        lock_path = Path(path)
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a+b") as handle:
+            fd = handle.fileno()
+            while True:
+                handle.seek(0)
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if not blocking:
+                        raise BlockingIOError(str(exc)) from exc
+                    time.sleep(0.02)
+            try:
+                yield handle
+            finally:
+                try:
+                    handle.seek(0)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+    else:
+        import fcntl
+
+        with Path(path).open("a", encoding="utf-8") as handle:
+            flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+            fcntl.flock(handle, flags)
+            yield handle
 
 
 def profile_lock(profile):

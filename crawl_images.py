@@ -58,7 +58,9 @@ def is_valid_image(url: str) -> bool:
 
 def sanitize_vendor_name(vendor_name: str) -> str:
     clean = re.sub(r'[\\/*?:"<>|]', "", vendor_name or "").strip()
-    return clean or "Restaurant"
+    if not clean or clean in (".", "..") or not clean.strip(". "):
+        return "Restaurant"
+    return clean
 
 
 def detect_block_reason(
@@ -319,12 +321,19 @@ def _indexed_image_exists(entry: dict, directory: str) -> bool:
     name = entry.get("file_name")
     if not isinstance(name, str) or not name or os.path.basename(name) != name:
         return False
-    try:
-        with Image.open(os.path.join(directory, name)) as image:
-            image.verify()
-    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
-        return False
-    return True
+    target_path = os.path.join(directory, name)
+    for attempt in range(4):
+        try:
+            with Image.open(target_path) as image:
+                image.verify()
+            return True
+        except PermissionError:
+            if attempt == 3:
+                return False
+            time.sleep(0.03)
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+            return False
+    return False
 
 
 def recover_image_index(index_path: str, entries: list[dict]) -> list[dict]:
@@ -1419,6 +1428,7 @@ async def main() -> int:
                 target_url=TARGET_URL,
                 save_dir=SAVE_DIR,
                 max_general_images=MAX_GENERAL_IMAGES,
+                skip_empty_vendor=bool(config.get("skip_empty_vendor", True)),
                 profile_dir=PROFILE_DIR,
                 verbose=True,
                 attempt=attempt,

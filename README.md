@@ -212,102 +212,88 @@ Ví dụ trên cần ít nhất 1.000 vendor hợp lệ. Với danh sách ngắn
 
 ---
 
-## Chạy multi-worker trên Linux hoặc WSL 2
+## Chạy multi-worker trên Windows 11 (PowerShell)
 
-`multi_worker.py` hỗ trợ 1–3 worker trên Linux. Trên Windows, dùng Ubuntu trong **WSL 2 có WSLg** để mở cửa sổ Chromium. Nếu chưa có WSL, mở PowerShell với quyền quản trị và chạy `wsl --install -d Ubuntu`, rồi mở Ubuntu sau khi cài xong. Chạy toàn bộ lệnh multi-worker trong terminal Ubuntu, kể cả lệnh cài Python và đăng nhập. Có thể dùng PowerShell với `json_crawler.py` nếu chỉ cần chạy luồng thông thường.
+`multi_worker.py` chạy trực tiếp trên **Windows 11** bằng Python thuần (PowerShell hoặc CMD), hỗ trợ 1–3 worker có profile và checkpoint riêng mà không cần WSL 2 hay Ubuntu.
 
-### 1. Kiểm tra môi trường
+### 1. Khởi tạo môi trường Python trên Window
 
-Thực hiện phần cài đặt Linux trên nhánh `feat/crawl-multi-worker`. Nếu dùng Ubuntu hoặc Debian và máy chưa có Python, Git hoặc gói tạo môi trường ảo, cài trước bằng `sudo apt install git python3 python3-venv`. Trong WSL, đặt repo trong hệ thống tệp Linux, ví dụ `~/Crawl_Ai`.
-
-Mở terminal ở thư mục repo và kiểm tra chương trình nhận lệnh. Trên Ubuntu hoặc Debian, nếu Chromium báo thiếu thư viện hệ thống, có thể chạy `./.venv/bin/python -m playwright install --with-deps chromium`.
-
-```bash
-./.venv/bin/python --version
-./.venv/bin/python multi_worker.py --help
+```powershell
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m playwright install chromium
 ```
 
-### 2. Chọn danh sách và đăng nhập hai profile
+Kiểm tra nhanh CLI:
 
-Chỉ cần **một tệp JSON nguồn** theo định dạng ở mục [cào hàng loạt từ JSON](#cào-hàng-loạt-từ-json). Ví dụ dưới đây dùng danh sách mẫu trong repo và chỉ lấy 10 dòng hợp lệ đầu tiên. Có thể đổi `INPUT` sang tệp của bạn. Supervisor loại trùng theo định danh địa điểm hoặc URL chuẩn hóa rồi chia các quán theo thứ tự thành những nhóm gần bằng nhau. Với 10 địa điểm duy nhất, hai worker nhận 5 và 5.
-
-```bash
-INPUT="$PWD/data/input/vendors.json"
-RUN_DIR="$PWD/data/multi_worker/pilot-2"
-PROFILES="$PWD/data/multi_worker/local-profiles"
-
-./.venv/bin/python login_account.py --profile-dir "$PROFILES/chrome_profile_worker_01"
-./.venv/bin/python login_account.py --profile-dir "$PROFILES/chrome_profile_worker_02"
+```powershell
+.\.venv\Scripts\python.exe --version
+.\.venv\Scripts\python.exe multi_worker.py --help
 ```
 
-Với mỗi lệnh, đăng nhập Google trong Chromium vừa mở và hoàn tất xác minh nếu có. Kiểm tra avatar tài khoản đã xuất hiện, quay lại terminal nhấn **Enter** và đợi script đóng Chromium. `.activated` ghi nhận lần kích hoạt, còn phiên đăng nhập có thể hết hạn. Mỗi worker dùng một thư mục profile riêng. Chạy lại lệnh đăng nhập cho profile cần xác minh sau khi worker đã thoát và nhả khóa.
+### 2. Đăng nhập profile (tự đọc mặc định từ `config/crawler_config.json`)
 
-### 3. Chạy thử và xem đầu ra
+Mỗi worker dùng một thư mục Chrome profile riêng cố định trong dự án (`multi_worker_profiles_dir`, mặc định `data\multi_worker\local-profiles`). Có thể dùng cờ ngắn `--worker 1/2/3` hoặc truyền `--profile-dir` thủ công:
 
-```bash
-./.venv/bin/python multi_worker.py \
-  --run-dir "$RUN_DIR" \
-  --profiles-dir "$PROFILES" \
-  --input "$INPUT" \
-  --workers 2 \
-  --limit 10
+```powershell
+.\.venv\Scripts\python.exe login_account.py --worker 1
+.\.venv\Scripts\python.exe login_account.py --worker 2
 ```
 
-`--limit` tính trên số dòng hợp lệ **trước khi loại trùng**. Cần ít nhất một địa điểm duy nhất cho mỗi worker. Mặc định dùng `config/crawler_config.json`. Có thể chỉ định tệp khác bằng `--config` khi tạo phiên. Mỗi worker có bản cấu hình riêng, được supervisor gắn đường dẫn input, output, cờ và log của worker.
+*(Hoặc truyền đường dẫn tùy chỉnh: `--profile-dir "$PWD\data\multi_worker\local-profiles\chrome_profile_worker_01"`.)*
 
-| Đường dẫn bên trong `RUN_DIR` | Nội dung |
+Với mỗi lệnh, đăng nhập Google trong cửa sổ Chromium vừa mở (hoàn tất xác minh nếu có). Khi thấy avatar tài khoản xuất hiện, quay lại PowerShell nhấn **Enter** để lưu `.activated` và đóng trình duyệt.
+
+### 3. Chạy 2 worker với 10 nhà hàng đầu tiên
+
+Nếu không truyền `--run-dir`, `--profiles-dir`, `--input`, tool tự lấy theo [crawler_config.json](file:///D:/Tool_Vigo/Crawl_Ai/config/crawler_config.json) (`multi_worker_run_dir = data/multi_worker/active`):
+
+```powershell
+.\.venv\Scripts\python.exe multi_worker.py --workers 2 --limit 10
+```
+
+*(Nếu muốn tách thư mục phiên riêng — ví dụ đổi từ 2 lên 3 worker — chỉ cần truyền thêm `--run-dir "$PWD\data\multi_worker\pilot-3"`.)*
+
+`--limit` tính trên số dòng hợp lệ **trước khi loại trùng**. Supervisor loại trùng theo định danh địa điểm hoặc URL chuẩn hóa rồi chia đều cho các worker (với 10 địa điểm duy nhất, hai worker nhận 5 và 5).
+
+| Đường dẫn bên trong `$RUN_DIR` | Nội dung |
 | --- | --- |
-| `assignments/worker_01.json`, `assignments/worker_02.json` | Phân công gồm STT, vị trí nguồn, vị trí riêng và tên thư mục đích của từng quán trong phiên 2 worker mới |
-| `workers/worker_01/vendors.json`, `workers/worker_02/vendors.json` | Danh sách mỗi worker thực sự đọc |
-| `workers/worker_0N/checkpoint.json` | Cờ tiến độ chung của worker |
-| `workers/worker_0N/state.flags/vendor-<vị trí>.json` | Cờ chi tiết của từng quán theo vị trí riêng |
-| `workers/worker_0N/state.json` | Kết quả từng quán và hàng chạy bù, với `status: retry` và `eligible_at` là thời điểm sớm nhất có thể thử lại |
-| `workers/worker_0N/logs/` | Nhật ký riêng của từng worker |
+| `assignments\worker_01.json`, `assignments\worker_02.json` | Phân công gồm STT, vị trí nguồn, vị trí riêng và tên thư mục đích của từng quán |
+| `workers\worker_01\vendors.json`, `workers\worker_02\vendors.json` | Danh sách mỗi worker thực sự đọc |
+| `workers\worker_0N\checkpoint.json` | Cờ tiến độ chung của worker |
+| `workers\worker_0N\state.flags\vendor-<vị trí>.json` | Cờ chi tiết của từng quán |
+| `workers\worker_0N\state.json` | Kết quả từng quán và hàng chờ chạy bù |
+| `workers\worker_0N\logs\` | Nhật ký riêng của từng worker |
 | `manifest.json`, `traffic.json` | Cấu hình phiên, trạng thái worker, cooldown chung và yêu cầu xác minh |
-| `merged/` | Nơi chứa ảnh chính của phiên 2 worker mới |
-| `merged-checksums.json` | Kích thước và SHA-256 của ảnh và metadata sau khi phiên ghi trực tiếp được xác minh |
+| `merged\` | Nơi chứa ảnh chính của phiên 2 worker mới |
+| `merged-checksums.json` | Kích thước và SHA-256 của ảnh và metadata sau khi xác minh |
 
-`worker_0N` là `worker_01`, `worker_02` hoặc `worker_03`. Với phiên 2 worker mới, supervisor chốt thư mục từng quán theo tên và vị trí nguồn để tránh ghi trùng. Ảnh được ghi thẳng vào `merged/` trong lúc chạy. Chỉ dùng thư mục này như bộ kết quả hoàn chỉnh khi `--status` báo `complete` và `merge.status` là `verified`. Phiên đã tạo theo cấu trúc cũ và phiên 1 hoặc 3 worker vẫn lưu trong `workers/worker_0N/output/` rồi sao chép khi hợp nhất. Thư mục `data/multi_worker/` được Git bỏ qua, gồm profile đăng nhập, checkpoint, log và ảnh của các ví dụ trên.
+Ảnh của phiên multi-worker (`1`, `2` hoặc `3` worker) đều được ghi trực tiếp vào `$RUN_DIR\merged\`. Chế độ `2` hoặc `3` worker dùng tối đa **`2` lượt mở Google Maps song song** (giới hạn an toàn cho 1 IP). Chỉ dùng thư mục `merged\` như kết quả hoàn chỉnh khi `--status` báo `complete` và `merge.status` là `verified`.
 
 ### 4. Theo dõi, dừng và chạy tiếp
 
-Trong terminal thứ hai, mở lại thư mục repo rồi đặt lại biến `RUN_DIR`. Dùng từng lệnh tương ứng với thao tác cần thực hiện.
+Mở cửa sổ PowerShell thứ hai tại thư mục repo:
 
-```bash
-RUN_DIR="$PWD/data/multi_worker/pilot-2"
+```powershell
+# Theo dõi tiến độ (tự đọc multi_worker_run_dir trong config, hoặc truyền thêm --run-dir "...")
+.\.venv\Scripts\python.exe multi_worker.py --status
 
-# Xem tiến độ
-./.venv/bin/python multi_worker.py --run-dir "$RUN_DIR" --status
+# Yêu cầu dừng êm (chờ worker lưu checkpoint rồi thoát)
+.\.venv\Scripts\python.exe multi_worker.py --stop
 
-# Yêu cầu dừng và chờ lệnh chạy ở terminal đầu thoát
-./.venv/bin/python multi_worker.py --run-dir "$RUN_DIR" --stop
-
-# Tiếp tục từ checkpoint sau khi supervisor cũ đã thoát
-./.venv/bin/python multi_worker.py --run-dir "$RUN_DIR" --resume
+# Chạy tiếp từ checkpoint sau khi phiên cũ đã thoát
+.\.venv\Scripts\python.exe multi_worker.py --resume
 ```
 
-`--resume` đọc phân công và cấu hình đã lưu. Giữ nguyên thư mục phiên, profile và các tệp do supervisor tạo. Quán đang chờ chạy bù vẫn thuộc worker ban đầu và dùng lại ảnh hợp lệ trong chỉ mục. Giới hạn là **10 lượt/quán**. Các lượt thuộc hàng chạy bù chờ **10 phút** ở nhóm lượt 1–6 và **15 phút** ở nhóm lượt 7–10. Nếu có `Retry-After` hoặc cooldown chung, crawler có thể phải chờ lâu hơn. `--resume --worker-id 2` chỉ tiếp tục phần của worker 02 sau khi supervisor cũ đã thoát. Với phiên ghi trực tiếp, `--merge` xác minh lại `merged/` tại chỗ sau khi mọi quán đã chốt.
+- `--resume --worker-id 2`: chỉ tiếp tục riêng worker 02 sau khi supervisor cũ đã thoát.
+- `--merge`: kiểm tra và xác minh lại `merged\` tại chỗ sau khi tất cả quán đã chốt.
 
-Nếu Google yêu cầu xác minh, xem worker nào được ghi trong `traffic.json`. Đợi cả phiên dừng, mở lại đúng profile bằng `login_account.py`, hoàn tất xác minh, đóng Chromium rồi dùng `--resume --acknowledge-review` trên cùng `RUN_DIR`.
+### 5. Xử lý lỗi thường gặp trên Windows
 
-### 5. Thử với ba worker
-
-Dùng **thư mục phiên mới** vì số worker và phân công đã được chốt khi tạo phiên. Có thể tái sử dụng profile 01 và 02 nếu chúng đang rảnh. Tạo thêm profile 03 và đăng nhập trước khi chạy.
-
-```bash
-./.venv/bin/python login_account.py --profile-dir "$PROFILES/chrome_profile_worker_03"
-
-./.venv/bin/python multi_worker.py \
-  --run-dir "$PWD/data/multi_worker/pilot-3" \
-  --profiles-dir "$PROFILES" \
-  --input "$INPUT" \
-  --workers 3 \
-  --limit 10
-```
-
-Với 10 địa điểm duy nhất, phiên ba worker chia **4–3–3**. Nhánh này cho phép tối đa **hai lượt mở và thu thập URL Maps đồng thời** ở chế độ đúng 2 worker. Chế độ 1 hoặc 3 worker dùng **một lượt Maps tại một thời điểm**. Với cấu hình mặc định, hai lần bắt đầu mở Maps trong phiên 2 worker cách nhau ít nhất **3,5 giây**. Mỗi worker tải ảnh tuần tự. HTTP 429, HTTP 503 và `Retry-After` dùng cooldown chung cho cả phiên. Mọi profile trên cùng máy vẫn có thể dùng chung IP.
-
-Dùng `./.venv/bin/python tests/run_multi_worker_pilot.py --maps-overlap` để kiểm tra hai lượt tải trang chồng thời gian với dữ liệu giả lập trên máy. Dùng `--direct-recovery` với cùng script để kiểm tra ghi trực tiếp, retry, worker bị dừng đột ngột và resume trên 12 quán giả lập. Để tiếp tục lô cào cũ, dùng `durable_crawler.py` với lệnh và checkpoint của lô đó.
+- **Lỗi `Profile đang được một tiến trình khác sử dụng`**: một worker hoặc cửa sổ `login_account.py` khác đang giữ profile/cổng CDP đó. Hãy đóng trình duyệt hoặc chạy `--stop` chờ phiên cũ thoát hẳn trước khi mở lại.
+- **Lỗi `Phiên đã tồn tại. Dùng --resume...`**: thư mục `--run-dir` đã có `manifest.json` từ lần chạy trước. Dùng `--resume` để chạy tiếp, hoặc chọn đường dẫn `--run-dir` mới nếu muốn cào phiên mới.
+- **Google yêu cầu xác minh (CAPTCHA / review)**: mở `traffic.json` trong `$RUN_DIR` để xem `worker` nào bị gắn cờ, đợi phiên dừng hẳn, chạy lại `login_account.py --profile-dir "$PROFILES\chrome_profile_worker_0N"` để xác minh, đóng Chromium rồi chạy `multi_worker.py --run-dir "$RUN_DIR" --resume --acknowledge-review`.
+- **Đường dẫn có dấu cách hoặc tiếng Việt**: luôn đặt biến đường dẫn trong dấu ngoặc kép `"..."` khi truyền vào PowerShell (ví dụ `"$RUN_DIR"`, `"$PROFILES"`).
 
 ---
 

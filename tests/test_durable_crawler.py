@@ -114,7 +114,7 @@ class DurableCrawlerTests(IsolatedAsyncioTestCase):
         ledger = self.ledger()
         row = ledger.data["rows"][0]
         failure = self.durable.CrawlFailure("HTTP 503", "gateway_upstream", retryable=True, status=503)
-        for level, seconds in enumerate((600, 900, 1800, 3600, 3600), 1):
+        for level, seconds in enumerate((300, 900, 1800, 3600, 3600), 1):
             now = time.time()
             ledger.failed(row, failure, self.policy, exhausted=True)
             self.assertEqual(ledger.data["outage_level"], level)
@@ -126,17 +126,16 @@ class DurableCrawlerTests(IsolatedAsyncioTestCase):
         self.assertEqual(ledger.data["blocked_until"], 0)
         self.assertEqual(ledger.data["outage_level"], 0)
 
-    def test_queued_attempts_wait_ten_or_fifteen_minutes(self):
+    def test_queued_attempts_wait_short_queue_delays(self):
         ledger = self.ledger()
         row = ledger.data["rows"][0]
         failure = self.durable.CrawlFailure("Timeout h1", "timeout", retryable=True)
         for status, tries, exhausted, seconds in (
             ("pending", 1, False, 5),
-            ("pending", 4, True, 600),
-            ("retry", 5, False, 600),
-            ("retry", 6, False, 900),
-            ("retry", 8, True, 900),
-            ("retry", 9, False, 900),
+            ("pending", 1, True, 25),
+            ("retry", 1, False, 25),
+            ("retry", 2, False, 30),
+            ("retry", 3, True, 30),
         ):
             with self.subTest(tries=tries, exhausted=exhausted):
                 row.update(status=status, tries=tries, attempts=1)

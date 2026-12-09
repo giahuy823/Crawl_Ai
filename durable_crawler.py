@@ -3,7 +3,6 @@
 import argparse
 import asyncio
 from contextlib import AsyncExitStack
-import fcntl
 from hashlib import file_digest
 import json
 import os
@@ -25,15 +24,15 @@ from crawl_images import (
     _read_output_json, _write_output_json, create_browser_config, create_image_http_client, recover_image_index,
 )
 from crawler_retry import CrawlFailure, RetryPolicy, VendorAttempt, record_vendor_failure
-from multi_worker_control import TrafficPaused, current_traffic, sync_directory
+from multi_worker_control import TrafficPaused, current_traffic, exclusive_lock, sync_directory
 
 
 OUTAGE_DELAYS = (300, 900, 1800, 3600)
 RESTART_DELAY = 60
-MAX_VENDOR_TRIES = 10
-LATE_RETRY_START = 7
-RETRY_QUEUE_DELAY = 10 * 60
-LATE_RETRY_DELAY = 15 * 60
+MAX_VENDOR_TRIES = 4
+LATE_RETRY_START = 3
+RETRY_QUEUE_DELAY = 25
+LATE_RETRY_DELAY = 30
 
 
 def read_rows(path):
@@ -156,11 +155,7 @@ class Ledger:
                 os.fsync(handle.fileno())
                 handle.close()
                 os.replace(temporary, self.path)
-                fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
+                sync_directory(self.path.parent)
             finally:
                 temporary.unlink(missing_ok=True)
 
@@ -365,8 +360,8 @@ async def run(ledger, config, logger, args):
     logger.log(f"[DURABLE] Tải tuần tự, nghỉ {image_delay:g}s sau mỗi ảnh.")
     logger.log(
         f"[DURABLE] Giới hạn {MAX_VENDOR_TRIES} lượt/quán. "
-        f"Chạy bù chờ {RETRY_QUEUE_DELAY // 60} phút trước lượt 1–{LATE_RETRY_START - 1}, "
-        f"{LATE_RETRY_DELAY // 60} phút trước lượt {LATE_RETRY_START}–{MAX_VENDOR_TRIES}."
+        f"Chạy bù lỗi thường chờ {RETRY_QUEUE_DELAY}s (lượt 1–{LATE_RETRY_START - 1}), "
+        f"{LATE_RETRY_DELAY}s (lượt {LATE_RETRY_START}–{MAX_VENDOR_TRIES}); 429/503 tối thiểu {OUTAGE_DELAYS[0] // 60} phút."
     )
     traffic = current_traffic.get()
     browser = create_browser_config(profile_dir=args.profile_dir, headless=True, verbose=False)
@@ -459,6 +454,13 @@ async def run(ledger, config, logger, args):
                         traffic.release_maps()
                         traffic.activity("idle")
                 if ok:
+                    if empty:
+                        try:
+                            out_path = Path(vendor_dir)
+                            if remove_empty_vendor_output(out_path.parent, out_path, vendor):
+                                sync_directory(out_path.parent)
+                        except (OSError, ValueError) as exc:
+                            logger.log(f"[DURABLE] Chưa xóa được thư mục 0 ảnh của vendor {vendor['stt']}: {exc}.")
                     ledger.success(row, empty)
                     ledger.update_main_flag()
                     logger.log(f"[DURABLE] Vendor {vendor['stt']} hoàn tất (Menu +{menu}, General +{general}, 0 ảnh={empty}).")
@@ -508,12 +510,17 @@ def supervise():
         nonlocal stopping
         stopping = True
         if child is not None and child.poll() is None:
-            child.send_signal(signal.SIGINT)
+            if os.name == "nt":
+                child.send_signal(signal.CTRL_BREAK_EVENT)
+            else:
+                child.send_signal(signal.SIGINT)
 
     signal.signal(signal.SIGINT, stop)
-    signal.signal(signal.SIGTERM, stop)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, stop)
+    popen_kwargs = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
     while not stopping:
-        child = subprocess.Popen(command, start_new_session=True)
+        child = subprocess.Popen(command, **popen_kwargs)
         code = child.wait()
         if stopping or code not in (75, -9, -11):
             return 130 if stopping else code
@@ -525,6 +532,9 @@ def supervise():
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=batch.DEFAULT_CONFIG_PATH)
     parser.add_argument("--state", default="data/progress/durable_state.json")
@@ -551,23 +561,22 @@ def main():
         parser.error("Cấu hình cần bật resume, tắt test_mode và bật ít nhất một nhóm ảnh.")
     lock_path = Path(args.lock_file)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            parser.error("Đang có một tiến trình crawler giữ khóa.")
-        logger = batch.CrawlLogger(config["log_file"], overwrite=False)
-        try:
-            ledger = Ledger(args.state, config, args.target, args.history, logger)
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            parser.error(str(exc))
-        try:
-            return asyncio.run(run(ledger, config, logger, args))
-        except KeyboardInterrupt:
-            return 130
-        except Exception as exc:
-            logger.log(f"[DURABLE] Tiến trình dừng do lỗi: {exc}.")
-            return 75
+    try:
+        with exclusive_lock(lock_path, blocking=False):
+            logger = batch.CrawlLogger(config["log_file"], overwrite=False)
+            try:
+                ledger = Ledger(args.state, config, args.target, args.history, logger)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                parser.error(str(exc))
+            try:
+                return asyncio.run(run(ledger, config, logger, args))
+            except KeyboardInterrupt:
+                return 130
+            except Exception as exc:
+                logger.log(f"[DURABLE] Tiến trình dừng do lỗi: {exc}.")
+                return 75
+    except BlockingIOError:
+        parser.error("Đang có một tiến trình crawler giữ khóa.")
 
 
 if __name__ == "__main__":

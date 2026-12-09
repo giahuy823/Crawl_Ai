@@ -144,7 +144,7 @@ class MultiWorkerTests(TestCase):
         logger = durable.batch.CrawlLogger(config["log_file"], overwrite=False)
         ledger = durable.Ledger(directory / "state.json", config, manifest["workers"][0]["count"], [], logger)
         row = ledger.data["rows"][0]
-        row.update(status="retry", tries=4, attempts=0)
+        row.update(status="retry", tries=2, attempts=0)
         ledger.save()
         args = SimpleNamespace(profile_dir=manifest["workers"][0]["profile"], from_index=1, through=1,
                                single_pass=False, resume_after_review=False)
@@ -164,7 +164,7 @@ class MultiWorkerTests(TestCase):
                 self.assertEqual(asyncio.run(durable.run(ledger, config, logger, args)), 0)
         finally:
             current_traffic.reset(token)
-        self.assertEqual(row["tries"], 5)
+        self.assertEqual(row["tries"], 3)
         self.assertEqual(row["status"], "empty")
 
     def test_image_503_defers_general_and_preserves_failure(self):
@@ -246,6 +246,9 @@ class MultiWorkerTests(TestCase):
         from PIL import Image
 
         manifest = self.prepare(3)
+        self.assertEqual(manifest["storage"], "direct_merged")
+        manifest.pop("storage", None)
+        atomic_json(self.root / "manifest.json", manifest)
         for worker in manifest["workers"]:
             directory = worker_dir(self.root, worker["id"])
             assignments = json.loads((self.root / worker["assignments"]).read_text())
@@ -324,4 +327,36 @@ class MultiWorkerTests(TestCase):
             atomic_json(directory / "state.json", {"rows": rows})
         merge_output(self.root, manifest)
         self.assertEqual(manifest["status"], "complete")
+        self.assertEqual(manifest["merge"]["files_after"], 0)
+
+    def test_direct_empty_vendor_removes_precreated_folder_in_merged(self):
+        import durable_crawler as durable
+
+        manifest = self.prepare(2)
+        for worker in manifest["workers"]:
+            directory = worker_dir(self.root, worker["id"])
+            config = json.loads((directory / "config.json").read_text())
+            logger = durable.batch.CrawlLogger(config["log_file"], overwrite=False)
+            ledger = durable.Ledger(directory / "state.json", config, worker["count"], [], logger)
+            args = SimpleNamespace(profile_dir=worker["profile"], from_index=1, through=worker["count"],
+                                   single_pass=False, resume_after_review=False)
+
+            @asynccontextmanager
+            async def service(*_args, **_kwargs):
+                yield object()
+
+            process = AsyncMock(return_value=(True, 0, 0, True, None, None, 0, 0))
+            with (patch.object(durable, "AsyncWebCrawler", service),
+                  patch.object(durable, "create_image_http_client", service),
+                  patch.object(durable.batch, "_process_vendor_with_retry", process)):
+                self.assertEqual(asyncio.run(durable.run(ledger, config, logger, args)), 0)
+
+            assignments = json.loads((self.root / worker["assignments"]).read_text())
+            for assignment in assignments:
+                self.assertFalse((self.root / "merged" / assignment["output_name"]).exists())
+
+        merge_output(self.root, manifest)
+        self.assertEqual(manifest["status"], "complete")
+        self.assertEqual(manifest["merge"]["status"], "verified")
+        self.assertEqual(manifest["merge"]["folders"], 0)
         self.assertEqual(manifest["merge"]["files_after"], 0)

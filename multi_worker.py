@@ -1,4 +1,4 @@
-"""Run an opt-in Crawl_Ai batch with one to three isolated Linux workers."""
+"""Run an opt-in Crawl_Ai batch with one to three isolated workers (Windows / Linux)."""
 
 import argparse
 import asyncio
@@ -15,10 +15,12 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
 from urllib.parse import parse_qs, unquote, urlsplit
+import psutil
 
 from multi_worker_control import atomic_json, current_traffic, exclusive_lock, profile_lock, read_json, sync_directory, Traffic
 
@@ -102,19 +104,27 @@ def partition(vendors, workers):
 def source_config(args):
     import json_crawler as batch
 
-    if not args.input or not args.input.is_file() or not args.config.is_file():
-        raise ValueError("Phiên mới cần --input và một tệp --config hợp lệ.")
+    if not args.config.is_file():
+        raise ValueError("Cần một tệp --config hợp lệ.")
     config = batch.load_config(str(args.config))
+    if args.input is None:
+        raw_input = Path(config.get("input_json", "data/input/vendors.json"))
+        args.input = raw_input if raw_input.is_absolute() else (REPO / raw_input)
+    args.input = args.input.resolve()
+    if not args.input.is_file():
+        raise ValueError(f"Không tìm thấy tệp danh sách nguồn: {args.input}")
     if not config["resume"] or config["test_mode"] or not (config["enable_menu"] or config["enable_general"]):
         raise ValueError("Cần bật resume, tắt test_mode và bật ít nhất một nhóm ảnh.")
     vendors, invalid = batch.load_and_validate_vendors(
         str(args.input), SimpleNamespace(log=lambda message: print(message, file=sys.stderr))
     )
+    if args.limit is not None:
+        vendors = vendors[:args.limit]
     for vendor in vendors:
         name = batch.sanitize_vendor_name(vendor["title"])
         if name in (".", "..") or "\0" in name:
             raise ValueError(f"Tên thư mục không hợp lệ tại STT {vendor['stt']}.")
-    return config, vendors[:args.limit], invalid
+    return config, vendors, invalid
 
 
 def choose_ports(count):
@@ -140,12 +150,23 @@ def prepare(root, args):
         path.name in saved_worker_data for path in (root / "workers").glob("worker_*/*")
     ):
         raise ValueError("Đã có dữ liệu phiên cũ. Cần khôi phục manifest trước khi tạo phiên.")
+    if args.input is None and args.config.is_file():
+        raw_cfg = read_json(args.config)
+        if isinstance(raw_cfg, dict) and raw_cfg.get("input_json"):
+            raw_input = Path(raw_cfg["input_json"])
+            args.input = raw_input if raw_input.is_absolute() else (REPO / raw_input)
     input_before = digest(args.input) if args.input and args.input.is_file() else None
     config, vendors, invalid = source_config(args)
     if digest(args.input) != input_before:
         raise ValueError("Danh sách nguồn thay đổi trong lúc đọc.")
     groups, duplicates = partition(vendors, args.workers)
-    profiles = args.profiles_dir or root / "profiles"
+    if args.profiles_dir is not None:
+        profiles = args.profiles_dir
+    elif (root / "profiles").is_dir():
+        profiles = root / "profiles"
+    else:
+        default_profiles = Path(config.get("multi_worker_profiles_dir", "data/multi_worker/local-profiles"))
+        profiles = default_profiles if default_profiles.is_absolute() else (REPO / default_profiles)
     profiles = profiles.resolve()
     profile_dirs = [profiles / f"chrome_profile_worker_{i:02}" for i in range(1, args.workers + 1)]
     if any(p.is_symlink() or not (p / ".activated").is_file() for p in profile_dirs):
@@ -154,7 +175,7 @@ def prepare(root, args):
     ports = choose_ports(args.workers)
     (root / "assignments").mkdir(exist_ok=True)
     manifests = []
-    direct = args.workers == 2
+    direct = True
     for worker_id, (group, profile, port) in enumerate(zip(groups, profile_dirs, ports), 1):
         name = f"worker_{worker_id:02}"
         directory = worker_dir(root, worker_id)
@@ -225,37 +246,62 @@ def direct_assignments(root, worker, config):
     return assignments
 
 
+def _is_matching_worker_process(pid: int | None, root: Path, worker_id: int) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        cmdline = psutil.Process(pid).cmdline()
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+        return False
+    norm_root = os.path.normcase(os.path.abspath(str(root)))
+    has_root = any(os.path.normcase(os.path.abspath(arg)) == norm_root for arg in cmdline) or str(root) in cmdline
+    return has_root and "--_worker" in cmdline and str(worker_id) in cmdline
+
+
 def close_orphan_browser(profile, port):
-    """Only close a reparented Chromium that owns this worker's exact profile and CDP port."""
-    expected = {os.fsencode(f"--user-data-dir={profile}"), f"--remote-debugging-port={port}".encode()}
-    for proc in Path("/proc").iterdir():
-        if not proc.name.isdecimal():
-            continue
+    """Only close an orphaned Chromium that owns this worker's exact profile and CDP port."""
+    norm_profile = os.path.normcase(os.path.abspath(str(profile)))
+    port_arg = f"--remote-debugging-port={port}"
+    for proc in psutil.process_iter(["pid", "ppid", "name", "cmdline"]):
         try:
-            if not expected.issubset((proc / "cmdline").read_bytes().split(b"\0")):
+            name = (proc.info.get("name") or "").lower()
+            if "chrome" not in name and "chromium" not in name:
                 continue
-            with os.fdopen(os.pidfd_open(int(proc.name)), "rb") as handle:
-                args = (proc / "cmdline").read_bytes().split(b"\0")
-                parent = (proc / "stat").read_text().rsplit(")", 1)[1].split()[1]
-                if not expected.issubset(args):
-                    continue
-                if parent != "1" or proc.stat().st_uid != os.getuid() or b"chrome" not in Path(os.fsdecode(args[0])).name.encode():
-                    raise ValueError(f"CDP {port} / profile vẫn do một tiến trình khác sử dụng.")
-                signal.pidfd_send_signal(handle.fileno(), signal.SIGTERM)
-                for _ in range(30):
-                    time.sleep(0.1)
-                    if not (proc / "cmdline").read_bytes():
-                        break
-                else:
-                    signal.pidfd_send_signal(handle.fileno(), signal.SIGKILL)
-        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            cmdline = proc.info.get("cmdline") or []
+            if port_arg not in cmdline:
+                continue
+            has_profile = any(
+                arg.startswith("--user-data-dir=")
+                and os.path.normcase(os.path.abspath(arg.split("=", 1)[1])) == norm_profile
+                for arg in cmdline
+            )
+            if not has_profile:
+                continue
+            ppid = proc.info.get("ppid") or 0
+            parent_alive = ppid > 1 and psutil.pid_exists(ppid) and ppid != os.getpid()
+            if parent_alive:
+                raise ValueError(f"CDP {port} / profile vẫn do một tiến trình khác sử dụng.")
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except psutil.TimeoutExpired:
+                proc.kill()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             continue
 
 
 def worker_main(root, worker_id, supervisor_pid, acknowledge_review):
-    # Linux delivers SIGINT even if the supervisor is killed. Check the fork/exec race too.
-    if ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGINT, 0, 0, 0) or os.getppid() != supervisor_pid:
-        return 75
+    if os.name == "posix":
+        # Linux delivers SIGINT even if the supervisor is killed. Check the fork/exec race too.
+        if ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGINT, 0, 0, 0) or os.getppid() != supervisor_pid:
+            return 75
+    else:
+        if not psutil.pid_exists(supervisor_pid):
+            return 75
+        if hasattr(signal, "SIGBREAK"):
+            def _handle_break(signum, frame):
+                raise KeyboardInterrupt()
+            signal.signal(signal.SIGBREAK, _handle_break)
     import durable_crawler as durable
 
     manifest = read_json(root / "manifest.json")
@@ -265,11 +311,12 @@ def worker_main(root, worker_id, supervisor_pid, acknowledge_review):
     if manifest.get("storage") == DIRECT_STORAGE:
         direct_assignments(root, worker, config)
     port = worker["cdp_port"]
-    port_locks = Path("/tmp") / f"crawl-ai-cdp-{os.getuid()}"
-    port_locks.mkdir(mode=0o700, exist_ok=True)
+    uid_suffix = os.getuid() if hasattr(os, "getuid") else "win"
+    port_locks = Path(tempfile.gettempdir()) / f"crawl-ai-cdp-{uid_suffix}"
+    port_locks.mkdir(exist_ok=True)
     worker_count = len(manifest["workers"])
     spacing = config["delay_between_vendors_sec"] if worker_count > 1 else 0.0
-    maps_slots = 2 if worker_count == 2 else 1
+    maps_slots = min(2, worker_count)
     # A zero local delay must not let the two-slot batch fire navigations in a burst.
     spacing = max(1.0 if maps_slots == 2 else 0.0, spacing)
     traffic = Traffic(root, worker_id, spacing, durable.OUTAGE_DELAYS[0], maps_slots=maps_slots)
@@ -323,12 +370,7 @@ def progress(root, manifest):
             )),
         }
         if worker["status"] == "running":
-            pid = worker["pid"]
-            try:
-                process = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")
-            except (FileNotFoundError, ProcessLookupError):
-                process = []
-            if not {os.fsencode(root), b"--_worker", str(worker["id"]).encode()}.issubset(process):
+            if not _is_matching_worker_process(worker.get("pid"), root, worker["id"]):
                 record["status"] = "interrupted"
         active = record["status"] == "running" and activity.get("phase") == "active"
         record["active"] = int(active)
@@ -530,14 +572,14 @@ def merge_output(root, manifest):
                 if source:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(source, target)
-                    with target.open("rb") as handle:
+                    with target.open("r+b") as handle:
                         os.fsync(handle.fileno())
                 else:
                     target.mkdir(parents=True, exist_ok=True)
             count = validate(staging)
             for directory, _, _ in os.walk(staging, topdown=False):
                 sync_directory(directory)
-            os.rename(staging, merged)
+            os.replace(staging, merged)
             sync_directory(root)
     manifest["merge"] = {"status": "verified", "folders": len(destinations), "files_before": files_before,
                          "files_after": count, "path": str(merged)}
@@ -568,14 +610,42 @@ def supervise(root, manifest, selected, lock, acknowledge_review):
             traffic["review"] = None
     stop_path.unlink(missing_ok=True)
     active, restart_at, failures = {}, {}, Counter()
+    log_paths, log_offsets, log_remainders = {}, {}, {}
     signalled = {}
     stopping = False
+
+    def _drain_worker_logs(number, *, flush_partial=False):
+        path = log_paths.get(number)
+        if not path or not path.is_file():
+            return
+        try:
+            with path.open("rb") as handle:
+                handle.seek(log_offsets.get(number, 0))
+                chunk = handle.read()
+                log_offsets[number] = handle.tell()
+        except OSError:
+            return
+        if chunk:
+            text = log_remainders.get(number, "") + chunk.decode("utf-8", errors="replace")
+            lines = text.splitlines(keepends=True)
+            rem = ""
+            if lines and not lines[-1].endswith(("\n", "\r")):
+                rem = lines.pop()
+            log_remainders[number] = rem
+            for raw in lines:
+                line = raw.rstrip("\r\n")
+                if line:
+                    print(f"[W{number}] {line}", flush=True)
+        if flush_partial and log_remainders.get(number):
+            line = log_remainders.pop(number).rstrip("\r\n")
+            if line:
+                print(f"[W{number}] {line}", flush=True)
 
     def request_stop(signum, frame):
         nonlocal stopping
         stopping = True
 
-    old_handlers = {sig: signal.signal(sig, request_stop) for sig in (signal.SIGINT, signal.SIGTERM)}
+    old_handlers = {sig: signal.signal(sig, request_stop) for sig in (signal.SIGINT, signal.SIGTERM) if hasattr(signal, sig.name)}
     manifest["status"] = "running"
     workers = {w["id"]: w for w in manifest["workers"]}
     waiting = set()
@@ -601,7 +671,7 @@ def supervise(root, manifest, selected, lock, acknowledge_review):
                     if child.poll() is not None or (not stopping and number == review_worker):
                         continue
                     if number not in signalled:
-                        child.send_signal(signal.SIGINT)
+                        child.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
                         signalled[number] = time.monotonic()
                     elif time.monotonic() - signalled[number] > 35:
                         child.kill()
@@ -614,11 +684,29 @@ def supervise(root, manifest, selected, lock, acknowledge_review):
                            str(number), "--_parent", str(os.getpid())]
                 if number in review_workers:
                     command.append("--acknowledge-review")
-                env = {**os.environ, "CRAWL4_AI_BASE_DIRECTORY": str(directory / "cache")}
-                with (directory / "logs" / "terminal.log").open("a", encoding="utf-8") as log:
-                    child = subprocess.Popen(command, cwd=REPO, stdin=subprocess.DEVNULL, stdout=log,
-                                             stderr=subprocess.STDOUT, start_new_session=True, env=env,
-                                             pass_fds=(lock.fileno(),))
+                env = {
+                    **os.environ,
+                    "CRAWL4_AI_BASE_DIRECTORY": str(directory / "cache"),
+                    "PYTHONUTF8": "1",
+                    "PYTHONIOENCODING": "utf-8",
+                }
+                popen_kwargs = {
+                    "cwd": REPO,
+                    "stdin": subprocess.DEVNULL,
+                    "stderr": subprocess.STDOUT,
+                    "env": env,
+                }
+                if os.name == "nt":
+                    popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+                else:
+                    popen_kwargs["start_new_session"] = True
+                    popen_kwargs["pass_fds"] = (lock.fileno(),)
+                log_path = directory / "logs" / "terminal.log"
+                log_paths[number] = log_path
+                log_offsets[number] = log_path.stat().st_size if log_path.is_file() else 0
+                log_remainders[number] = ""
+                with log_path.open("a", encoding="utf-8") as log:
+                    child = subprocess.Popen(command, stdout=log, **popen_kwargs)
                     print(f"Worker {number:02} PID {child.pid}", flush=True)
                 active[number] = child
                 waiting.remove(number)
@@ -626,9 +714,11 @@ def supervise(root, manifest, selected, lock, acknowledge_review):
                 save()
                 break
             for number, child in list(active.items()):
+                _drain_worker_logs(number)
                 code = child.poll()
                 if code is None:
                     continue
+                _drain_worker_logs(number, flush_partial=True)
                 worker = workers[number]
                 worker["elapsed"] = worker.get("elapsed", 0) + time.time() - worker["launched"]
                 worker.update(pid=None, exit_code=code)
@@ -656,12 +746,14 @@ def supervise(root, manifest, selected, lock, acknowledge_review):
         if active:
             for number, child in active.items():
                 if child.poll() is None and number not in signalled:
-                    child.send_signal(signal.SIGINT)
+                    child.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
             for child in active.values():
                 try:
                     child.wait(timeout=25)
                 except subprocess.TimeoutExpired:
                     child.terminate()
+            for number in list(active):
+                _drain_worker_logs(number, flush_partial=True)
         for sig, handler in old_handlers.items():
             signal.signal(sig, handler)
     manifest["status"] = "review" if read_json(root / "traffic.json")["review"] else "paused"
@@ -672,8 +764,20 @@ def supervise(root, manifest, selected, lock, acknowledge_review):
     return 2 if not stopping and not stop_path.exists() else 130
 
 
+def _resolve_default_run_dir(config_path: Path) -> Path:
+    default_dir = Path("data/multi_worker/active")
+    if config_path.is_file():
+        try:
+            cfg = read_json(config_path)
+            if isinstance(cfg, dict) and cfg.get("multi_worker_run_dir"):
+                default_dir = Path(cfg["multi_worker_run_dir"])
+        except Exception:
+            pass
+    return default_dir if default_dir.is_absolute() else (REPO / default_dir)
+
+
 def cli(args):
-    root = args.run_dir.resolve()
+    root = (args.run_dir or _resolve_default_run_dir(args.config)).resolve()
     # Keep the opt-in session physically separate from the legacy crawler's output and checkpoints.
     protected = (REPO, REPO / "output", REPO / "data" / "progress", REPO / "chrome_profile")
     if any(root == path or (path != REPO and root.is_relative_to(path)) for path in protected):
@@ -709,6 +813,9 @@ def cli(args):
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--workers", type=int, choices=(1, 2, 3))
@@ -716,7 +823,7 @@ def main():
         modes.add_argument(f"--{name}", action="store_true")
     modes.add_argument("--_worker", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--_parent", type=int, help=argparse.SUPPRESS)
-    parser.add_argument("--run-dir", type=Path, required=True)
+    parser.add_argument("--run-dir", type=Path, default=None, help="Thư mục phiên chạy (mặc định đọc từ multi_worker_run_dir trong config).")
     parser.add_argument("--input", type=lambda value: Path(value).resolve())
     parser.add_argument("--config", type=lambda value: Path(value).resolve(), default=REPO / "config/crawler_config.json")
     parser.add_argument("--profiles-dir", type=Path)
@@ -724,8 +831,6 @@ def main():
     parser.add_argument("--worker-id", type=int, choices=(1, 2, 3))
     parser.add_argument("--acknowledge-review", action="store_true")
     args = parser.parse_args()
-    if sys.platform != "linux":
-        parser.error("Multi-worker yêu cầu Linux hoặc WSL.")
     if (args.limit is not None and args.limit < 1) or (args.worker_id and not args.resume):
         parser.error("--limit phải dương. --worker-id chỉ dùng với --resume.")
     if args.acknowledge_review and not (args.resume or args._worker):

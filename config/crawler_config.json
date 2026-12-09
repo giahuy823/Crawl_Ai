@@ -1,6 +1,8 @@
 {
   "input_json": "data/input/vendors.json",
   "output_dir": "output",
+  "multi_worker_run_dir": "data/multi_worker/active",
+  "multi_worker_profiles_dir": "data/multi_worker/local-profiles",
   "flag_file": "data/progress/crawler_flag.json",
   "log_file": "data/logs/crawler.log",
   "max_vendors_per_run": 0,
