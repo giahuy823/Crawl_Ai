@@ -4,6 +4,8 @@
 /downloaded_images/
 /audit_output/
 /chrome_profile/
+/chrome_profile_worker_*/
+/data/multi_worker/
 /data/logs/
 /data/progress/
 

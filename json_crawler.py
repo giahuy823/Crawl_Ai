@@ -21,6 +21,7 @@ from crawl_images import (
     sanitize_vendor_name,
 )
 from crawler_http_diagnostics import HttpDiagnostics
+from multi_worker_control import TrafficPaused, atomic_json, current_traffic
 from crawler_retry import (
     MAX_RETRIES, RETRY_DELAY, RETRY_JITTER, CrawlFailure, RetryPolicy, VendorAttempt,
     connection_failure, record_vendor_failure,
@@ -254,6 +255,9 @@ def save_flag(flag_file: str, flag_state: dict) -> None:
         "current_menu_done": bool(flag_state.get("current_menu_done", False)),
         "current_general_done": bool(flag_state.get("current_general_done", False)),
     }
+    if current_traffic.get():
+        atomic_json(flag_file, payload, indent=2)
+        return
     tmp_path = flag_file + ".tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
@@ -389,6 +393,8 @@ async def _process_vendor_with_retry(
                 ),
                 timeout=vendor_hard_timeout,
             )
+        except TrafficPaused:
+            raise
         except TimeoutError:
             res = {}
             state.failure = CrawlFailure(

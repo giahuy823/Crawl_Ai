@@ -1,0 +1,628 @@
+"""Run an opt-in Crawl_Ai batch with one to three isolated Linux workers."""
+
+import argparse
+import asyncio
+from collections import Counter
+from contextlib import ExitStack
+import ctypes
+from hashlib import file_digest
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+from types import SimpleNamespace
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from multi_worker_control import atomic_json, current_traffic, exclusive_lock, profile_lock, read_json, sync_directory, Traffic
+
+
+VERSION = 1
+REPO = Path(__file__).resolve().parent
+STATE_NAME = "state.json"
+
+
+def digest(path):
+    with path.open("rb") as source:
+        return file_digest(source, "sha256").hexdigest()
+
+
+def worker_dir(root, worker_id):
+    return root / "workers" / f"worker_{worker_id:02}"
+
+
+def read_if_present(path, default):
+    return read_json(path) if path.exists() else default
+
+
+def place_keys(url):
+    """Use Maps IDs and retain a canonical URL as a fallback for short links."""
+    parts = urlsplit(url)
+    path = unquote(parts.path).rstrip("/")
+    query = parse_qs(parts.query, keep_blank_values=True)
+    host = (parts.hostname or "").lower()
+    google = host in ("google.com", "www.google.com", "maps.google.com") or (
+        host.startswith(("www.google.", "maps.google.")) and host.count(".") <= 3
+    )
+    ids = set()
+    if google:
+        # The last !1s hex pair is the active place in photo/review deep links.
+        hex_ids = re.findall(r"!1s0x[\da-f]+:0x([\da-f]+)", path, re.I)
+        if hex_ids:
+            ids.add(("cid", str(int(hex_ids[-1], 16))))
+        for cid in query.get("cid", []) + query.get("ludocid", []):
+            if cid.isascii() and cid.isdecimal():
+                ids.add(("cid", str(int(cid))))
+        for key in ("place_id", "query_place_id"):
+            ids.update(("place_id", item.removeprefix("place_id:")) for item in query.get(key, []) if item)
+        ids.update(("place_id", item) for item in re.findall(r"!1s(ChIJ[\w-]+)", path))
+        knowledge_ids = re.findall(r"!16s(/g/[\w-]+)", path)
+        if knowledge_ids:
+            ids.add(("google_entity", knowledge_ids[-1]))
+        for key in ("authuser", "hl", "entry", "g_ep", "g_st", "ved", "utm_source"):
+            query.pop(key, None)
+        if host in ("google.com", "www.google.com", "maps.google.com"):
+            host = "google.com"
+    canonical = tuple(sorted((key, tuple(values)) for key, values in query.items()))
+    return ids | {("url", host, parts.port, path, canonical)}
+
+
+def partition(vendors, workers):
+    unique, duplicates, seen = [], [], {}
+    for source_index, vendor in enumerate(vendors, 1):
+        keys = place_keys(vendor["url"])
+        matches = {seen[key] for key in keys if key in seen}
+        if len(matches) > 1:
+            raise ValueError(f"Định danh địa điểm mâu thuẫn tại vị trí {source_index}.")
+        if matches:
+            first = matches.pop()
+            duplicates.append({"source_index": source_index, "first": first, "stt": vendor["stt"]})
+        else:
+            first = source_index
+            unique.append((source_index, vendor))
+        seen.update(dict.fromkeys(keys, first))
+    if len(unique) < workers:
+        raise ValueError("Số nhà hàng duy nhất ít hơn số worker.")
+    size, remainder = divmod(len(unique), workers)
+    groups, offset = [], 0
+    for i in range(workers):
+        end = offset + size + (i < remainder)
+        groups.append(unique[offset:end])
+        offset = end
+    return groups, duplicates
+
+
+def source_config(args):
+    import json_crawler as batch
+
+    if not args.input or not args.input.is_file() or not args.config.is_file():
+        raise ValueError("Phiên mới cần --input và một tệp --config hợp lệ.")
+    config = batch.load_config(str(args.config))
+    if not config["resume"] or config["test_mode"] or not (config["enable_menu"] or config["enable_general"]):
+        raise ValueError("Cần bật resume, tắt test_mode và bật ít nhất một nhóm ảnh.")
+    vendors, invalid = batch.load_and_validate_vendors(
+        str(args.input), SimpleNamespace(log=lambda message: print(message, file=sys.stderr))
+    )
+    for vendor in vendors:
+        name = batch.sanitize_vendor_name(vendor["title"])
+        if name in (".", "..") or "\0" in name:
+            raise ValueError(f"Tên thư mục không hợp lệ tại STT {vendor['stt']}.")
+    return config, vendors[:args.limit], invalid
+
+
+def choose_ports(count):
+    with ExitStack() as stack:
+        sockets = [stack.enter_context(socket.socket()) for _ in range(count)]
+        for listener in sockets:
+            listener.bind(("127.0.0.1", 0))
+        return [listener.getsockname()[1] for listener in sockets]
+
+
+def prepare(root, args):
+    saved_worker_data = ("state.json", "state.flags", "checkpoint.json", "output")
+    if (root / "merged").exists() or any(
+        path.name in saved_worker_data for path in (root / "workers").glob("worker_*/*")
+    ):
+        raise ValueError("Đã có dữ liệu phiên cũ. Cần khôi phục manifest trước khi tạo phiên.")
+    input_before = digest(args.input) if args.input and args.input.is_file() else None
+    config, vendors, invalid = source_config(args)
+    if digest(args.input) != input_before:
+        raise ValueError("Danh sách nguồn thay đổi trong lúc đọc.")
+    groups, duplicates = partition(vendors, args.workers)
+    profiles = args.profiles_dir or root / "profiles"
+    profiles = profiles.resolve()
+    profile_dirs = [profiles / f"chrome_profile_worker_{i:02}" for i in range(1, args.workers + 1)]
+    if any(p.is_symlink() or not (p / ".activated").is_file() for p in profile_dirs):
+        missing = [str(p) for p in profile_dirs if p.is_symlink() or not (p / ".activated").is_file()]
+        raise ValueError("Cần kích hoạt thủ công profile riêng: " + ", ".join(missing))
+    ports = choose_ports(args.workers)
+    (root / "assignments").mkdir(exist_ok=True)
+    manifests = []
+    for worker_id, (group, profile, port) in enumerate(zip(groups, profile_dirs, ports), 1):
+        name = f"worker_{worker_id:02}"
+        directory = worker_dir(root, worker_id)
+        logs = directory / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        vendors_path = directory / "vendors.json"
+        cfg_path = directory / "config.json"
+        assignments = root / "assignments" / f"{name}.json"
+        atomic_json(vendors_path, [vendor for _, vendor in group])
+        atomic_json(assignments, [
+            {"local_index": index, "source_index": source_index, "vendor": vendor}
+            for index, (source_index, vendor) in enumerate(group, 1)
+        ])
+        atomic_json(cfg_path, {**config, "input_json": str(vendors_path), "isolated_vendor_output": True,
+                              "output_dir": str(directory / "output"), "flag_file": str(directory / "checkpoint.json"),
+                              "log_file": str(logs / "crawler.log"), "popup_log": False})
+        manifests.append({
+            "id": worker_id, "count": len(group), "assignments": str(assignments.relative_to(root)),
+            "assignment_sha256": digest(assignments), "input_sha256": digest(vendors_path),
+            "config_sha256": digest(cfg_path),
+            "profile": str(profile), "cdp_port": port, "status": "ready", "pid": None,
+        })
+    traffic = {"until": 0, "next_maps": 0, "next_request": 0, "recovery": False, "review": None,
+               "reason": None, "worker": None}
+    atomic_json(root / "traffic.json", traffic)
+    manifest = {
+        "version": VERSION, "batch_id": root.name, "started_at": time.time(), "source": str(args.input),
+        "source_sha256": input_before, "total": len(vendors), "invalid": invalid, "duplicates": duplicates,
+        "worker_count": len(manifests), "workers": manifests, "status": "ready", "merge": {"status": "pending"},
+    }
+    atomic_json(root / "manifest.json", manifest)
+    return manifest
+
+
+def verify_worker(root, worker, *, require_profile=True):
+    directory = worker_dir(root, worker["id"])
+    for name, expected in (
+        (directory / "vendors.json", worker["input_sha256"]),
+        (directory / "config.json", worker["config_sha256"]),
+        (root / worker["assignments"], worker["assignment_sha256"]),
+    ):
+        if digest(name) != expected:
+            raise ValueError(f"Dữ liệu đã chốt của worker {worker['id']} bị thay đổi: {name.name}.")
+    profile = Path(worker["profile"])
+    if require_profile and (profile.is_symlink() or not (profile / ".activated").is_file()):
+        raise ValueError(f"Profile của worker {worker['id']} chưa kích hoạt hoặc không còn đúng đường dẫn.")
+    return directory, profile
+
+
+def close_orphan_browser(profile, port):
+    """Only close a reparented Chromium that owns this worker's exact profile and CDP port."""
+    expected = {os.fsencode(f"--user-data-dir={profile}"), f"--remote-debugging-port={port}".encode()}
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdecimal():
+            continue
+        try:
+            if not expected.issubset((proc / "cmdline").read_bytes().split(b"\0")):
+                continue
+            with os.fdopen(os.pidfd_open(int(proc.name)), "rb") as handle:
+                args = (proc / "cmdline").read_bytes().split(b"\0")
+                parent = (proc / "stat").read_text().rsplit(")", 1)[1].split()[1]
+                if not expected.issubset(args):
+                    continue
+                if parent != "1" or proc.stat().st_uid != os.getuid() or b"chrome" not in Path(os.fsdecode(args[0])).name.encode():
+                    raise ValueError(f"CDP {port} / profile vẫn do một tiến trình khác sử dụng.")
+                signal.pidfd_send_signal(handle.fileno(), signal.SIGTERM)
+                for _ in range(30):
+                    time.sleep(0.1)
+                    if not (proc / "cmdline").read_bytes():
+                        break
+                else:
+                    signal.pidfd_send_signal(handle.fileno(), signal.SIGKILL)
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+
+
+def worker_main(root, worker_id, supervisor_pid, acknowledge_review):
+    # Linux delivers SIGINT even if the supervisor is killed. Check the fork/exec race too.
+    if ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGINT, 0, 0, 0) or os.getppid() != supervisor_pid:
+        return 75
+    import durable_crawler as durable
+
+    manifest = read_json(root / "manifest.json")
+    worker = manifest["workers"][worker_id - 1]
+    directory, profile = verify_worker(root, worker)
+    config = read_json(directory / "config.json")
+    port = worker["cdp_port"]
+    port_locks = Path("/tmp") / f"crawl-ai-cdp-{os.getuid()}"
+    port_locks.mkdir(mode=0o700, exist_ok=True)
+    spacing = config["delay_between_vendors_sec"] if len(manifest["workers"]) > 1 else 0.0
+    traffic = Traffic(root, worker_id, max(0, spacing), durable.OUTAGE_DELAYS[0])
+    args = SimpleNamespace(profile_dir=str(profile), cdp_port=port, from_index=1, through=worker["count"],
+                           single_pass=False, resume_after_review=acknowledge_review)
+    token = current_traffic.set(traffic)
+    try:
+        with profile_lock(profile), exclusive_lock(port_locks / f"{port}.lock"), exclusive_lock(directory / "worker.lock"):
+            close_orphan_browser(profile, port)
+            logger = durable.batch.CrawlLogger(config["log_file"], overwrite=False)
+            ledger = durable.Ledger(directory / STATE_NAME, config, worker["count"], [], logger)
+            traffic.activity("idle")
+            return asyncio.run(durable.run(ledger, config, logger, args))
+    except BlockingIOError as exc:
+        print(f"Worker {worker_id}: profile, CDP hoặc checkpoint đang được sử dụng: {exc}", file=sys.stderr)
+        return 3
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        print(f"Worker {worker_id}: {exc}", file=sys.stderr)
+        return 75
+    finally:
+        current_traffic.reset(token)
+
+
+def progress(root, manifest):
+    workers, totals = [], Counter()
+    for worker in manifest["workers"]:
+        directory = worker_dir(root, worker["id"])
+        state = read_if_present(directory / STATE_NAME, {"rows": []})
+        rows = state["rows"]
+        count = Counter(row["status"] for row in rows)
+        count["pending"] += worker["count"] - len(rows)
+        metrics = read_if_present(directory / "metrics.json", {})
+        activity = read_if_present(directory / "activity.json", {})
+        record = {
+            "id": worker["id"], "assigned": worker["count"], "status": worker["status"],
+            **{key: count[key] for key in ("done", "empty", "pending", "retry", "manual")},
+            "finished": count["done"] + count["empty"],
+            "unfinished": worker["count"] - count["done"] - count["empty"],
+            "quick_retry": sum(r["status"] in ("pending", "retry") and r["attempts"] > 0
+                               and r["eligible_at"] > time.time() for r in rows),
+            "makeup_waiting": sum(r["status"] == "retry" and not r["attempts"] for r in rows),
+            "retry_limit_done": sum(r["status"] == "done" and r.get("retry_limit_reached") is True for r in rows),
+            "retry_limit_empty": sum(r["status"] == "empty" and r.get("retry_limit_reached") is True for r in rows),
+            "http_429": metrics.get("http_429", 0), "http_503": metrics.get("http_503", 0),
+            "captcha": metrics.get("captcha", 0), "image_attempts": metrics.get("image", 0),
+            "image_responses_ok": metrics.get("image_ok", 0), "maps_attempts": metrics.get("maps", 0),
+            "elapsed_seconds": round(worker.get("elapsed", 0) + (
+                max(0, time.time() - worker["launched"]) if worker["status"] == "running" else 0
+            )),
+        }
+        if worker["status"] == "running":
+            pid = worker["pid"]
+            try:
+                process = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")
+            except (FileNotFoundError, ProcessLookupError):
+                process = []
+            if not {os.fsencode(root), b"--_worker", str(worker["id"]).encode()}.issubset(process):
+                record["status"] = "interrupted"
+        active = record["status"] == "running" and activity.get("phase") == "active"
+        record["active"] = int(active)
+        if active and activity.get("vendor"):
+            vendor = dict(activity["vendor"])
+            assignments = read_json(root / worker["assignments"])
+            vendor["source_index"] = assignments[vendor["index"] - 1]["source_index"]
+            record["current_vendor"] = vendor
+        totals.update({key: value for key, value in record.items() if type(value) is int and key not in
+                       ("id", "elapsed_seconds")})
+        workers.append(record)
+    return {
+        "batch_id": manifest["batch_id"],
+        "status": ("interrupted" if manifest["status"] == "running" and any(
+            worker["status"] == "interrupted" for worker in workers
+        ) and not any(worker["status"] == "running" for worker in workers) else manifest["status"]),
+        "source_vendors": manifest["total"],
+        "duplicates": len(manifest["duplicates"]), "elapsed_seconds": round(time.time() - manifest["started_at"]),
+        "traffic": read_json(root / "traffic.json"), "totals": dict(totals),
+        "workers": workers, "merge": manifest["merge"],
+    }
+
+
+def vendor_files(directory, vendor):
+    from crawl_images import _indexed_image_exists
+
+    summary = directory / "vendor_info.json"
+    data = read_json(summary) if summary.is_file() else {}
+    if not data or str(data.get("stt")) != str(vendor["stt"]) or data.get("target_url") != vendor["url"]:
+        raise ValueError(f"vendor_info.json không khớp STT {vendor['stt']}: {directory}")
+    files = [summary.relative_to(directory)]
+    for group in ("menu", "general"):
+        group_dir = directory / group
+        index = group_dir / f"{group}_images_info.json"
+        entries = read_json(index) if index.is_file() else []
+        seen = set()
+        for entry in entries:
+            name = entry["file_name"]
+            if name in seen or not _indexed_image_exists(entry, str(group_dir)):
+                raise ValueError(f"Ảnh hoặc chỉ mục không hợp lệ: {directory.name}/{group}/{name}.")
+            seen.add(name)
+            files.append((group_dir / name).relative_to(directory))
+        if index.is_file():
+            files.append(index.relative_to(directory))
+        if data.get(f"total_{group}_images", 0) != len(seen):
+            raise ValueError(f"Số ảnh {group} không khớp vendor_info.json: {directory}.")
+    indexed = set(files)
+    for item in directory.rglob("*"):
+        if item.is_symlink():
+            raise ValueError(f"Không hợp nhất đường dẫn liên kết: {item}.")
+        if item.is_file() and item.relative_to(directory) not in indexed and not (
+            item.name.startswith(".crawl-ai-") and item.suffix == ".tmp"
+        ):
+            raise ValueError(f"Tệp chưa nằm trong chỉ mục: {item}.")
+    return files
+
+
+def merge_output(root, manifest):
+    merged = root / "merged"
+    destinations, files_before = [], 0
+    names = set()
+    for worker in manifest["workers"]:
+        directory, _ = verify_worker(root, worker, require_profile=False)
+        state = read_json(directory / STATE_NAME)
+        assignments = read_json(root / worker["assignments"])
+        if len(state["rows"]) != len(assignments):
+            raise ValueError(f"Checkpoint worker {worker['id']} không khớp phân công.")
+        for row, assignment in zip(state["rows"], assignments):
+            vendor = assignment["vendor"]
+            if row["index"] != assignment["local_index"] or row["vendor"] != vendor:
+                raise ValueError(f"Định danh checkpoint worker {worker['id']} không khớp phân công.")
+            if row["status"] not in ("done", "empty"):
+                raise ValueError(f"STT {vendor['stt']} chưa chốt, không hợp nhất.")
+            base = directory / "output" / str(row["index"])
+            folders = list(base.iterdir()) if base.exists() else []
+            if not folders and row["status"] == "empty":
+                continue
+            if len(folders) != 1 or not folders[0].is_dir() or folders[0].is_symlink():
+                raise ValueError(f"Thư mục ảnh không đúng cấu trúc: {base}.")
+            source = folders[0]
+            paths = vendor_files(source, vendor)
+            if row["status"] == "empty":
+                if any(path.suffix != ".json" for path in paths):
+                    raise ValueError(f"Vendor {vendor['stt']} đã chốt 0 ảnh nhưng có ảnh.")
+                continue
+            name = source.name
+            if name.casefold() in names:
+                suffix = re.sub(r"[^\w.-]+", "_", str(vendor["stt"]))
+                name = f"{source.name}_{suffix}"
+                counter = assignment["source_index"]
+                while name.casefold() in names:
+                    name = f"{source.name}_{suffix}_{counter}"
+                    counter += 1
+            names.add(name.casefold())
+            destinations.append((source, name, paths))
+            files_before += len(paths)
+    expected = {Path(name) / path: source / path for source, name, paths in destinations for path in paths}
+    for source, name, _ in destinations:
+        # Keep empty menu/general directories when the original output has them.
+        for group in ("menu", "general"):
+            if (source / group).is_dir():
+                expected[Path(name) / group] = None
+
+    def validate(target):
+        actual = {p.relative_to(target) for p in target.rglob("*") if p.is_file()}
+        if actual != {path for path, source in expected.items() if source}:
+            raise ValueError("Số lượng hoặc tên tệp sau hợp nhất không khớp.")
+        for relative, source in expected.items():
+            path = target / relative
+            if path.is_symlink() or (source and digest(path) != digest(source)) or (not source and not path.is_dir()):
+                raise ValueError(f"Kết quả hợp nhất không khớp: {relative}.")
+        return len(actual)
+
+    if merged.is_symlink():
+        raise ValueError("Đường dẫn merged không được là liên kết.")
+    if merged.exists():
+        count = validate(merged)
+    else:
+        with TemporaryDirectory(prefix=".merge-", dir=root) as temporary:
+            staging = Path(temporary) / "merged"
+            staging.mkdir()
+            for relative, source in expected.items():
+                target = staging / relative
+                if source:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source, target)
+                    with target.open("rb") as handle:
+                        os.fsync(handle.fileno())
+                else:
+                    target.mkdir(parents=True, exist_ok=True)
+            count = validate(staging)
+            for directory, _, _ in os.walk(staging, topdown=False):
+                sync_directory(directory)
+            os.rename(staging, merged)
+            sync_directory(root)
+    manifest["merge"] = {"status": "verified", "folders": len(destinations), "files_before": files_before,
+                         "files_after": count, "path": str(merged)}
+    manifest["status"] = "complete"
+    atomic_json(root / "manifest.json", manifest)
+
+
+def supervise(root, manifest, selected, lock, acknowledge_review):
+    from durable_crawler import RESTART_DELAY
+
+    manifest_path = root / "manifest.json"
+    if not selected or any(i < 1 or i > len(manifest["workers"]) for i in selected):
+        raise ValueError("Worker không thuộc phiên đã chốt.")
+    if manifest["status"] == "complete":
+        merge_output(root, manifest)
+        return 0
+    stop_path = root / "stop.json"
+    control = Traffic(root, min(selected), 0, 0)
+    review_workers = {w["id"] for w in manifest["workers"] if read_if_present(
+        worker_dir(root, w["id"]) / STATE_NAME, {}
+    ).get("review")}
+    with control.transaction() as traffic:
+        if traffic["review"]:
+            review_workers.add(traffic["review"]["worker"])
+        if review_workers and (not acknowledge_review or not review_workers <= selected):
+            raise ValueError(f"Xác minh thủ công và chọn các worker sau để tiếp tục: {sorted(review_workers)}.")
+        if review_workers:
+            traffic["review"] = None
+    stop_path.unlink(missing_ok=True)
+    active, restart_at, failures = {}, {}, Counter()
+    signalled = {}
+    stopping = False
+
+    def request_stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+
+    old_handlers = {sig: signal.signal(sig, request_stop) for sig in (signal.SIGINT, signal.SIGTERM)}
+    manifest["status"] = "running"
+    workers = {w["id"]: w for w in manifest["workers"]}
+    waiting = set()
+    for number, worker in workers.items():
+        state = read_if_present(worker_dir(root, number) / STATE_NAME, {"rows": []})
+        complete = len(state["rows"]) == worker["count"] and all(r["status"] in ("done", "empty") for r in state["rows"])
+        worker.update(status="complete" if complete else "paused", pid=None)
+        if number in selected and not complete:
+            waiting.add(number)
+
+    def save():
+        atomic_json(manifest_path, manifest)
+
+    save()
+    try:
+        while active or waiting:
+            new_review = read_json(root / "traffic.json")["review"]
+            review_worker = new_review["worker"] if new_review else None
+            stopping = stopping or stop_path.exists()
+            if stopping or new_review:
+                waiting.clear()
+                for number, child in active.items():
+                    if child.poll() is not None or (not stopping and number == review_worker):
+                        continue
+                    if number not in signalled:
+                        child.send_signal(signal.SIGINT)
+                        signalled[number] = time.monotonic()
+                    elif time.monotonic() - signalled[number] > 35:
+                        child.kill()
+            for number in sorted(waiting):
+                if time.monotonic() < restart_at.get(number, 0):
+                    continue
+                worker = workers[number]
+                directory = worker_dir(root, number)
+                command = [sys.executable, "-u", __file__, "--run-dir", str(root), "--_worker",
+                           str(number), "--_parent", str(os.getpid())]
+                if number in review_workers:
+                    command.append("--acknowledge-review")
+                env = {**os.environ, "CRAWL4_AI_BASE_DIRECTORY": str(directory / "cache")}
+                with (directory / "logs" / "terminal.log").open("a", encoding="utf-8") as log:
+                    child = subprocess.Popen(command, cwd=REPO, stdin=subprocess.DEVNULL, stdout=log,
+                                             stderr=subprocess.STDOUT, start_new_session=True, env=env,
+                                             pass_fds=(lock.fileno(),))
+                    print(f"Worker {number:02} PID {child.pid}", flush=True)
+                active[number] = child
+                waiting.remove(number)
+                worker.update(status="running", pid=child.pid, launched=time.time())
+                save()
+                break
+            for number, child in list(active.items()):
+                code = child.poll()
+                if code is None:
+                    continue
+                worker = workers[number]
+                worker["elapsed"] = worker.get("elapsed", 0) + time.time() - worker["launched"]
+                worker.update(pid=None, exit_code=code)
+                state = read_if_present(worker_dir(root, number) / STATE_NAME, {"rows": []})
+                completed = len(state["rows"]) == worker["count"] and all(
+                    row["status"] in ("done", "empty") for row in state["rows"])
+                if completed:
+                    worker["status"] = "complete"
+                elif state.get("review") or number == review_worker:
+                    worker["status"] = "review"
+                elif stopping or new_review:
+                    worker["status"] = "paused"
+                elif code in (75, -9, -11, -15) and failures[number] < 2:
+                    failures[number] += 1
+                    worker["status"] = "restarting"
+                    restart_at[number] = time.monotonic() + RESTART_DELAY
+                    waiting.add(number)
+                else:
+                    worker["status"] = "failed"
+                del active[number]
+                save()
+            if active or waiting:
+                time.sleep(0.25)
+    finally:
+        if active:
+            for number, child in active.items():
+                if child.poll() is None and number not in signalled:
+                    child.send_signal(signal.SIGINT)
+            for child in active.values():
+                try:
+                    child.wait(timeout=25)
+                except subprocess.TimeoutExpired:
+                    child.terminate()
+        for sig, handler in old_handlers.items():
+            signal.signal(sig, handler)
+    manifest["status"] = "review" if read_json(root / "traffic.json")["review"] else "paused"
+    save()
+    if all(worker["status"] == "complete" for worker in workers.values()):
+        merge_output(root, manifest)
+        return 0
+    return 2 if not stopping and not stop_path.exists() else 130
+
+
+def cli(args):
+    root = args.run_dir.resolve()
+    # Keep the opt-in session physically separate from the legacy crawler's output and checkpoints.
+    protected = (REPO, REPO / "output", REPO / "data" / "progress", REPO / "chrome_profile")
+    if any(root == path or (path != REPO and root.is_relative_to(path)) for path in protected):
+        raise ValueError("--run-dir cần một thư mục phiên riêng.")
+    manifest_path = root / "manifest.json"
+    if args._worker is not None:
+        return worker_main(root, args._worker, args._parent, args.acknowledge_review)
+    if args.status or args.stop:
+        manifest = read_json(manifest_path)
+        if args.stop:
+            atomic_json(root / "stop.json", {"requested_at": time.time()})
+            return 0
+        print(json.dumps(progress(root, manifest), ensure_ascii=False, indent=2))
+        return 0
+    if not manifest_path.exists() and not args.workers:
+        raise ValueError("Chưa có phiên này. Dùng --workers để tạo phiên mới.")
+    root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    os.environ["CRAWL4_AI_BASE_DIRECTORY"] = str(root / "supervisor_cache")
+    with exclusive_lock(root / "supervisor.lock") as lock:
+        if args.workers:
+            if manifest_path.exists():
+                raise ValueError("Phiên đã tồn tại. Dùng --resume và giữ nguyên phân công.")
+            manifest = prepare(root, args)
+        else:
+            manifest = read_json(manifest_path)
+        if manifest["version"] != VERSION:
+            raise ValueError("Phiên bản manifest không được hỗ trợ.")
+        if args.merge:
+            merge_output(root, manifest)
+            return 0
+        selected = {args.worker_id} if args.worker_id else {w["id"] for w in manifest["workers"]}
+        return supervise(root, manifest, selected, lock, args.acknowledge_review)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--workers", type=int, choices=(1, 2, 3))
+    for name in ("resume", "stop", "status", "merge"):
+        modes.add_argument(f"--{name}", action="store_true")
+    modes.add_argument("--_worker", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--_parent", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--run-dir", type=Path, required=True)
+    parser.add_argument("--input", type=lambda value: Path(value).resolve())
+    parser.add_argument("--config", type=lambda value: Path(value).resolve(), default=REPO / "config/crawler_config.json")
+    parser.add_argument("--profiles-dir", type=Path)
+    parser.add_argument("--limit", type=int, help="Giới hạn số vendor hợp lệ trước khi loại trùng.")
+    parser.add_argument("--worker-id", type=int, choices=(1, 2, 3))
+    parser.add_argument("--acknowledge-review", action="store_true")
+    args = parser.parse_args()
+    if sys.platform != "linux":
+        parser.error("Multi-worker yêu cầu Linux hoặc WSL.")
+    if (args.limit is not None and args.limit < 1) or (args.worker_id and not args.resume):
+        parser.error("--limit phải dương. --worker-id chỉ dùng với --resume.")
+    if args.acknowledge_review and not (args.resume or args._worker):
+        parser.error("--acknowledge-review chỉ dùng khi khôi phục sau xác minh.")
+    try:
+        return cli(args)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"Multi-worker: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,5 +1,5 @@
 import asyncio
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, nullcontext
 from io import BytesIO
 import os
 import re
@@ -12,6 +12,8 @@ from PIL import Image, ImageOps
 from crawl4ai import AsyncWebCrawler, BrowserConfig, CrawlerRunConfig, CacheMode
 from crawler_http_diagnostics import BODY_SCAN_BYTES, HttpDiagnostics
 from crawler_retry import CrawlFailure, RetryPolicy, VendorAttempt, connection_failure, http_failure, record_vendor_failure
+
+from multi_worker_control import TrafficPaused, atomic_json, current_traffic, sync_directory
 
 # ==============================================================================
 # 1. CẤU HÌNH HỆ THỐNG
@@ -186,21 +188,42 @@ async def _fetch_image(
             ), exc)
         return data, None
 
-    try:
-        return await asyncio.wait_for(fetch(), timeout=max(10.0, float(timeout) + 15.0))
-    except (TimeoutError, httpx.TimeoutException) as exc:
-        return None, report(CrawlFailure("Tải ảnh quá thời gian", "timeout", retryable=True), exc)
-    except (httpx.NetworkError, httpx.RemoteProtocolError, httpx.ProxyError) as exc:
-        failure = connection_failure(str(exc))
-        if failure.error_type == "tls_error":
-            return None, report(failure, exc)
-        return None, report(CrawlFailure(str(exc) or type(exc).__name__, "network", retryable=True), exc)
-    except (httpx.HTTPError, httpx.InvalidURL) as exc:
-        return None, report(CrawlFailure(str(exc) or type(exc).__name__, "download_error"), exc)
+    async def fetch_with_errors():
+        try:
+            return await asyncio.wait_for(fetch(), timeout=max(10.0, float(timeout) + 15.0))
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            return None, report(CrawlFailure("Tải ảnh quá thời gian", "timeout", retryable=True), exc)
+        except (httpx.NetworkError, httpx.RemoteProtocolError, httpx.ProxyError) as exc:
+            failure = connection_failure(str(exc))
+            if failure.error_type == "tls_error":
+                return None, report(failure, exc)
+            return None, report(CrawlFailure(str(exc) or type(exc).__name__, "network", retryable=True), exc)
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
+            return None, report(CrawlFailure(str(exc) or type(exc).__name__, "download_error"), exc)
+
+    traffic = current_traffic.get()
+    with traffic.request("image") if traffic else nullcontext() as outcome:
+        result = await fetch_with_errors()
+        if outcome:
+            outcome(result[1])
+        return result
 
 
 def _save_image(path: str, data: bytes) -> None:
     # Exclusive creation keeps a retry from overwriting an existing image.
+    if current_traffic.get():
+        target = os.path.dirname(path)
+        with NamedTemporaryFile(dir=target, prefix=".crawl-ai-", suffix=".tmp", delete=False) as staging:
+            try:
+                staging.write(data)
+                staging.flush()
+                os.fsync(staging.fileno())
+                staging.close()
+                os.link(staging.name, path)
+                sync_directory(target)
+            finally:
+                os.unlink(staging.name)
+        return
     handle = open(path, "xb")
     try:
         with handle:
@@ -278,6 +301,9 @@ def _read_output_json(path: str, default: list | dict) -> list | dict:
 
 
 def _write_output_json(path: str, data: list | dict) -> None:
+    if current_traffic.get():
+        atomic_json(path, data, indent=2)
+        return
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(path), delete=False) as handle:
         temporary = handle.name
         try:
@@ -299,6 +325,23 @@ def _indexed_image_exists(entry: dict, directory: str) -> bool:
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
         return False
     return True
+
+
+def recover_image_index(index_path: str, entries: list[dict]) -> list[dict]:
+    """Reconcile the last image write in an isolated worker, including after SIGKILL."""
+    journal_path = index_path + ".pending"
+    pending = _read_output_json(journal_path, {})
+    if not pending:
+        return entries
+    if _indexed_image_exists(pending, os.path.dirname(index_path)):
+        if any(entry["file_name"] == pending["file_name"] and entry["url"] != pending["url"] for entry in entries):
+            raise ValueError(f"Ảnh đang ghi xung đột chỉ mục: {journal_path}")
+        entries = [entry for entry in entries if entry["url"] != pending["url"]] + [pending]
+        entries.sort(key=lambda entry: int(re.search(r"_(\d+)\.[^.]+$", entry["file_name"])[1]))
+        _write_output_json(index_path, entries)
+    os.unlink(journal_path)
+    sync_directory(os.path.dirname(index_path))
+    return entries
 
 
 def _prioritize_failure(failures: list[CrawlFailure]) -> CrawlFailure | None:
@@ -335,6 +378,9 @@ async def _download_image_batch(
 ) -> tuple[list[dict], int, int, list[int], CrawlFailure | None]:
     """Reuse indexed images and persist successful downloads before the next attempt."""
     ext = _normalize_image_format(image_format)
+    traffic = current_traffic.get()
+    if traffic:
+        existing_entries = recover_image_index(index_path, existing_entries)
     indexed = {entry.get("url") for entry in existing_entries if _indexed_image_exists(entry, target_dir)}
     occupied = set(os.listdir(target_dir)) | {entry.get("file_name") for entry in existing_entries}
     ordinal = re.compile(rf"{re.escape(file_prefix)}_(\d+)\.[^.]+", re.IGNORECASE)
@@ -382,17 +428,30 @@ async def _download_image_batch(
             key = (label, url)
             failure = attempt.permanent_images.get(key)
             if failure is None:
-                data, failure = await _fetch_image(
-                    http_client, url, download_timeout_sec, compress, jpeg_quality, ext,
-                    diagnostics=diagnostics, category=label,
-                )
+                try:
+                    data, failure = await _fetch_image(
+                        http_client, url, download_timeout_sec, compress, jpeg_quality, ext,
+                        diagnostics=diagnostics, category=label,
+                    )
+                except TrafficPaused:
+                    stop_event.set()
+                    raise
                 if failure is None:
                     try:
+                        record = {"file_name": name, "url": url}
+                        if traffic:
+                            # Record ownership first so a crash after publishing the image can be repaired.
+                            _write_output_json(index_path + ".pending", record)
                         _save_image(os.path.join(target_dir, name), data)
-                        saved[idx] = {"file_name": name, "url": url}
+                        saved[idx] = record
                         _write_output_json(index_path, merged_index())
+                        if traffic:
+                            os.unlink(index_path + ".pending")
+                            sync_directory(target_dir)
                     except OSError as exc:
                         saved.pop(idx, None)
+                        if traffic:
+                            stop_event.set()
                         failure = CrawlFailure(f"Không ghi được ảnh hoặc JSON: {exc}", "output_error")
                     else:
                         statuses.append(200)
@@ -404,7 +463,7 @@ async def _download_image_batch(
                     statuses.append(failure.status)
                 if not failure.retryable:
                     attempt.permanent_images[key] = failure
-                if failure.defer_remaining_images():
+                if failure.defer_remaining_images() or (traffic and failure.status == 503):
                     stop_event.set()
             if delay_between_images_sec > 0 and not stop_event.is_set():
                 await asyncio.sleep(delay_between_images_sec)
@@ -1062,10 +1121,14 @@ async def _run_vendor_crawl(
 ) -> dict:
     attempt.failure = None
     if attempt.payload is None:
-        attempt.payload, attempt.failure = await _load_maps_payload(
-            crawler, target_url, enable_menu, enable_general, max_general_images, page_timeout_ms, verbose,
-            diagnostics=diagnostics,
-        )
+        traffic = current_traffic.get()
+        with traffic.request("maps") if traffic else nullcontext() as outcome:
+            attempt.payload, attempt.failure = await _load_maps_payload(
+                crawler, target_url, enable_menu, enable_general, max_general_images, page_timeout_ms, verbose,
+                diagnostics=diagnostics,
+            )
+            if outcome:
+                outcome(attempt.failure)
     if attempt.failure:
         failure = attempt.failure
         return {
@@ -1186,7 +1249,9 @@ async def _run_vendor_crawl(
         )
         http_statuses.extend(menu_statuses)
 
-    defer_general = menu_failure and menu_failure.defer_remaining_images()
+    defer_general = menu_failure and (
+        menu_failure.defer_remaining_images() or (current_traffic.get() and menu_failure.status == 503)
+    )
     if gallery_failure:
         general_errors = 1
         general_failure = gallery_failure

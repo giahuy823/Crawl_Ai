@@ -209,6 +209,62 @@ Ví dụ trên cần ít nhất 1.000 vendor hợp lệ. Với danh sách ngắn
 
 ---
 
+## THỬ NGHIỆM MULTI-WORKER TRÊN LINUX HOẶC WSL
+
+`multi_worker.py` là lệnh riêng cho một phiên thử nghiệm có 1–3 worker. Mỗi worker gọi vòng chạy của `durable_crawler.py` và giữ một Chromium, profile, cổng CDP, checkpoint, thư mục cờ và log riêng. Luồng cào hiện tại vẫn dùng các lệnh cũ.
+
+Chuẩn bị một tệp JSON vendor thử nghiệm theo định dạng dữ liệu đầu vào của crawler. Khởi tạo thủ công từng profile cần dùng trong thư mục của phiên. Chạy lệnh đăng nhập cho từng profile, hoàn tất xác minh nếu có, rồi đóng trình duyệt trước khi chạy crawler.
+
+```bash
+RUN_DIR=data/multi_worker/pilot-2
+INPUT=/duong-dan/toi/vendors-thu-nghiem.json
+./.venv/bin/python login_account.py --profile-dir "$RUN_DIR/profiles/chrome_profile_worker_01"
+./.venv/bin/python login_account.py --profile-dir "$RUN_DIR/profiles/chrome_profile_worker_02"
+./.venv/bin/python multi_worker.py --run-dir "$RUN_DIR" --input "$INPUT" --workers 2
+```
+
+Dùng thư mục phiên khác khi thử số worker khác. Kích hoạt đủ 1, 2 hoặc 3 profile trong phiên tương ứng. Nếu đã có bộ profile thử nghiệm riêng, có thể truyền `--profiles-dir` lúc tạo phiên. Thư mục đó chứa các tên `chrome_profile_worker_01`, `chrome_profile_worker_02` và `chrome_profile_worker_03`. Khóa profile ngăn đăng nhập lại trong lúc worker đang giữ profile. Tệp `.activated` ghi nhận lần kích hoạt thủ công. Google có thể yêu cầu xác minh lại khi phiên hết hiệu lực.
+
+```bash
+./.venv/bin/python multi_worker.py --run-dir data/multi_worker/pilot-1 --input "$INPUT" --workers 1
+./.venv/bin/python multi_worker.py --run-dir data/multi_worker/pilot-3 --input "$INPUT" --workers 3
+./.venv/bin/python multi_worker.py --run-dir "$RUN_DIR" --status
+./.venv/bin/python multi_worker.py --run-dir "$RUN_DIR" --stop
+./.venv/bin/python multi_worker.py --run-dir "$RUN_DIR" --resume
+./.venv/bin/python multi_worker.py --run-dir "$RUN_DIR" --resume --worker-id 2
+./.venv/bin/python multi_worker.py --run-dir "$RUN_DIR" --merge
+```
+
+Chọn `--config` khi cần dùng cấu hình riêng. `--limit` chọn số vị trí hợp lệ đầu tiên trước khi loại trùng. Một phiên giữ nguyên số worker và phân công từ lần khởi tạo. Khi resume, dùng lại `--run-dir`. `--resume --worker-id 2` chỉ mở worker 2 khi supervisor cũ đã thoát. Trong phiên đang chạy, supervisor có thể tự mở lại worker gặp lỗi tiến trình, còn các worker khác giữ phần việc của mình.
+
+```text
+data/multi_worker/pilot-2/
+├── manifest.json
+├── traffic.json
+├── assignments/worker_01.json
+├── profiles/chrome_profile_worker_01/
+├── workers/
+│   └── worker_01/
+│       ├── config.json
+│       ├── vendors.json
+│       ├── state.json
+│       ├── state.flags/
+│       ├── checkpoint.json
+│       ├── metrics.json
+│       ├── logs/
+│       └── output/<vị trí riêng>/<thư mục quán>/
+└── merged/<thư mục quán>/
+```
+
+- Manifest ghi vị trí nguồn, STT, ánh xạ từ vị trí nguồn sang vị trí riêng, các URL nhận diện trùng và mã băm của phân công, input và cấu hình từng worker. Lệnh resume đọc bản đã lưu. Các địa điểm cùng tên được tách theo định danh và thư mục làm việc. Hai URL rút gọn khác nhau mà không lộ Place ID có thể cần được đối chiếu trong nguồn trước khi chạy.
+- Worker tiếp tục từ ledger, cửa sổ retry và các cờ từng quán của chính nó. Ảnh đã ghi trước khi ngắt được đối chiếu với bản ghi URL và tên file để khôi phục chỉ mục. Một quán chờ chạy bù vẫn thuộc worker ban đầu để tiếp tục đúng cờ. Các cờ legacy và hàng chạy bù của phiên sản xuất vẫn thuộc phiên cũ. Lệnh này khởi tạo batch riêng, không có chức năng chuyển một phiên legacy đang cào dở sang multi-worker.
+- Bộ điều phối giới hạn một lượt điều hướng Maps đồng thời và giữ tải ảnh tuần tự trong từng worker. 429, 503 và Retry-After kích hoạt giãn cách chung. Sau cooldown, một request thăm dò được phép trước khi tiếp tục. Các request đã gửi có thể còn đang hoàn tất. Profile riêng vẫn dùng chung IP và gateway.
+- Khi crawler phát hiện yêu cầu xác minh hoặc tín hiệu dừng tương đương, supervisor dừng các worker khác và lưu worker báo sự kiện trong `traffic.json`. Sau khi xử lý thủ công trên profile liên quan và đóng Chrome, chạy `--resume --acknowledge-review`. Nếu chỉ chọn một worker thì phải chọn worker đang cần xác minh. Trạng thái `manual` vì lỗi khác cần được xử lý trước khi công bố batch hoàn tất.
+- Supervisor kiểm tra nhà hàng đã chốt, định danh, chỉ mục, số lượng và nội dung ảnh trước khi đưa `merged/` vào sử dụng. Nếu hai thư mục cùng tên, kết quả dùng hậu tố STT hoặc vị trí để giữ cả hai. Có thể chạy lại `--merge` để đối chiếu kết quả đã công bố. Tệp trong `merged/` là bản sao để công cụ hậu xử lý có thể dùng riêng, cần đủ dung lượng cho kết quả.
+- Dùng bài kiểm thử cục bộ `python tests/run_multi_worker_pilot.py` để so sánh 1–3 worker với cùng trang và ảnh giả lập. Thêm `--crash` để kiểm tra worker bị kill, `--supervisor-crash` để kiểm tra khôi phục sau khi supervisor bị kill, hoặc `--legacy` để đối chiếu với lệnh cào cũ. Phép đo cục bộ không cho biết tốc độ hay tỷ lệ lỗi thực tế trên Google Maps.
+
+---
+
 ## CẤU TRÚC KẾT QUẢ TẢI VỀ
 
 ```text

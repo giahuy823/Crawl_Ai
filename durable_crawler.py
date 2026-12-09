@@ -20,8 +20,12 @@ import time
 from crawl4ai import AsyncWebCrawler
 
 import json_crawler as batch
-from crawl_images import _indexed_image_exists, create_browser_config, create_image_http_client
+from crawl_images import (
+    _indexed_image_exists, _normalize_image_format, _normalize_resolution_param,
+    _read_output_json, _write_output_json, create_browser_config, create_image_http_client, recover_image_index,
+)
 from crawler_retry import CrawlFailure, RetryPolicy, VendorAttempt, record_vendor_failure
+from multi_worker_control import TrafficPaused, current_traffic
 
 
 OUTAGE_DELAYS = (300, 900, 1800, 3600)
@@ -220,14 +224,40 @@ class Ledger:
         self.batch_pause(time.time())
         self.save()
 
+    def vendor_output(self, row):
+        root = Path(self.config["output_dir"])
+        if self.config.get("isolated_vendor_output"):
+            root /= str(row["index"])
+        return Path(batch.resolve_vendor_dir(str(root), row["vendor"]))
+
     def finish_at_retry_limit(self, row, logger):
         vendor = row["vendor"]
-        output = Path(batch.resolve_vendor_dir(self.config["output_dir"], vendor))
+        output = self.vendor_output(row)
+        if self.config.get("isolated_vendor_output") and output.is_dir():
+            indexed_counts = {}
+            for group in ("menu", "general"):
+                directory = output / group
+                index = str(directory / f"{group}_images_info.json")
+                entries = recover_image_index(index, _read_output_json(index, []))
+                indexed_counts[group] = sum(_indexed_image_exists(entry, str(directory)) for entry in entries)
+            if any(indexed_counts.values()):
+                path = str(output / "vendor_info.json")
+                config = self.config
+                image_format = _normalize_image_format(config["image_format"])
+                menu = _normalize_resolution_param(config["menu_resolution"])
+                general = _normalize_resolution_param(config["general_resolution"])
+                summary = {"vendor_name": vendor["title"], "target_url": vendor["url"],
+                           "image_format": image_format,
+                           "resolution": f"menu={menu}, general={general} ({image_format.upper()}, Full uncropped)",
+                           **{key: vendor[key] for key in ("stt", "phone", "address", "cuisineType") if vendor.get(key)}}
+                summary.update(_read_output_json(path, {}))
+                summary.update({f"total_{group}_images": count for group, count in indexed_counts.items()})
+                _write_output_json(path, summary)
         has_image = any(
             _indexed_image_exists({"file_name": path.name}, str(path.parent))
             for group in ("menu", "general")
             for path in (output / group).rglob("*")
-            if path.is_file() and path.suffix.lower() != ".json"
+            if path.is_file() and path.suffix.lower() not in (".json", ".tmp")
         )
         row.update(
             status="done" if has_image else "empty",
@@ -242,7 +272,7 @@ class Ledger:
         self.save()
         if not has_image:
             try:
-                if remove_empty_vendor_output(self.config["output_dir"], output, vendor):
+                if remove_empty_vendor_output(output.parent, output, vendor):
                     logger.log(f"[DURABLE] Đã xóa thư mục 0 ảnh của vendor {vendor['stt']}.")
             except (OSError, ValueError) as exc:
                 logger.log(f"[DURABLE] Chưa xóa được thư mục 0 ảnh của vendor {vendor['stt']}: {exc}.")
@@ -314,10 +344,18 @@ async def run(ledger, config, logger, args):
         f"Chạy bù chờ {RETRY_QUEUE_DELAY // 60} phút trước lượt 1–{LATE_RETRY_START - 1}, "
         f"{LATE_RETRY_DELAY // 60} phút trước lượt {LATE_RETRY_START}–{MAX_VENDOR_TRIES}."
     )
+    traffic = current_traffic.get()
     browser = create_browser_config(profile_dir=args.profile_dir, headless=True, verbose=False)
     with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        browser.debugging_port = probe.getsockname()[1]
+        port = getattr(args, "cdp_port", 0)
+        if port:
+            probe.settimeout(0.25)
+            if probe.connect_ex(("127.0.0.1", port)) == 0:
+                raise OSError(f"Cổng CDP {port} vẫn đang có tiến trình lắng nghe.")
+            browser.debugging_port = port
+        else:
+            probe.bind(("127.0.0.1", 0))
+            browser.debugging_port = probe.getsockname()[1]
     browser.host = "127.0.0.1"
     stack = AsyncExitStack()
     crawler = None
@@ -331,6 +369,9 @@ async def run(ledger, config, logger, args):
                     break
                 idle = max(row["eligible_at"], ledger.data["blocked_until"]) - time.time()
                 if idle > 0:
+                    if traffic:
+                        traffic.vendor = {"index": row["index"], "stt": row["vendor"]["stt"]}
+                        traffic.activity("waiting")
                     if idle >= 30 and crawler is not None:
                         await batch._close_crawler_safely(stack, args.profile_dir, logger)
                         crawler = None
@@ -343,7 +384,7 @@ async def run(ledger, config, logger, args):
                     current, attempt = row, VendorAttempt()
                 flag = ledger.flag_for(row)
                 vendor = row["vendor"]
-                vendor_dir = batch.resolve_vendor_dir(config["output_dir"], vendor)
+                vendor_dir = str(ledger.vendor_output(row))
                 complete = all(not config[f"enable_{group}"] or flag[f"current_{group}_done"]
                                for group in ("menu", "general"))
                 if complete:
@@ -361,12 +402,38 @@ async def run(ledger, config, logger, args):
                     continue
                 if crawler is None:
                     crawler = await stack.enter_async_context(AsyncWebCrawler(config=browser))
-                ledger.started(row)
-                logger.log(f"[DURABLE] Vendor {vendor['stt']} {row['index']}/{args.through}, lượt {row['attempts']}.")
-                ok, menu, general, empty, error, _, _, _ = await batch._process_vendor_with_retry(
-                    crawler, client, vendor, flag, str(ledger.flag_path(row)), f"[{row['index']}/{args.through}]",
-                    vendor_dir, single_attempt, logger, attempt_state=attempt,
-                )
+                if traffic:
+                    traffic.vendor = {"index": row["index"], "stt": vendor["stt"]}
+                    try:
+                        if attempt.payload is None:
+                            traffic.reserve_maps()
+                        elif traffic.wait_seconds():
+                            raise TrafficPaused
+                    except TrafficPaused:
+                        traffic.activity("waiting")
+                        await traffic.wait()
+                        continue
+                previous = row["attempts"], row["tries"]
+                try:
+                    if traffic:
+                        traffic.activity("active")
+                    ledger.started(row)
+                    logger.log(f"[DURABLE] Vendor {vendor['stt']} {row['index']}/{args.through}, lượt {row['attempts']}.")
+                    ok, menu, general, empty, error, _, _, _ = await batch._process_vendor_with_retry(
+                        crawler, client, vendor, flag, str(ledger.flag_path(row)), f"[{row['index']}/{args.through}]",
+                        vendor_dir, single_attempt, logger, attempt_state=attempt,
+                    )
+                except TrafficPaused:
+                    row["attempts"], row["tries"] = previous
+                    ledger.save()
+                    traffic.release_maps()
+                    traffic.activity("waiting")
+                    await traffic.wait()
+                    continue
+                finally:
+                    if traffic:
+                        traffic.release_maps()
+                        traffic.activity("idle")
                 if ok:
                     ledger.success(row, empty)
                     ledger.update_main_flag()
@@ -380,13 +447,18 @@ async def run(ledger, config, logger, args):
                     capped = row["tries"] >= MAX_VENDOR_TRIES
                     exhausted = row["attempts"] > policy.max_retries or capped
                     ledger.failed(row, failure, policy, exhausted)
+                    if traffic and failure.status in (429, 503):
+                        traffic.extend(ledger.data["blocked_until"], failure.reason)
                     if exhausted or not failure.retryable or failure.stop_batch:
                         record_vendor_failure(logger.log_file, vendor, failure.reason, min(row["tries"] - 1, policy.max_retries))
                     if capped and failure.retryable and not failure.stop_batch:
                         ledger.finish_at_retry_limit(row, logger)
                     if exhausted:
                         current = None
-                    if failure.error_type in ("browser_hang", "timeout") and attempt.payload is None:
+                    closed_browser = traffic and failure.error_type == "network" and any(
+                        marker in failure.reason.lower() for marker in ("browser has been closed", "cdp endpoint")
+                    )
+                    if (failure.error_type in ("browser_hang", "timeout") or closed_browser) and attempt.payload is None:
                         await batch._close_crawler_safely(stack, args.profile_dir, logger)
                         crawler = None
                     if failure.stop_batch:
