@@ -114,7 +114,7 @@ class DurableCrawlerTests(IsolatedAsyncioTestCase):
         ledger = self.ledger()
         row = ledger.data["rows"][0]
         failure = self.durable.CrawlFailure("HTTP 503", "gateway_upstream", retryable=True, status=503)
-        for level, seconds in enumerate((300, 900, 1800, 3600, 3600), 1):
+        for level, seconds in enumerate((600, 900, 1800, 3600, 3600), 1):
             now = time.time()
             ledger.failed(row, failure, self.policy, exhausted=True)
             self.assertEqual(ledger.data["outage_level"], level)
@@ -126,18 +126,34 @@ class DurableCrawlerTests(IsolatedAsyncioTestCase):
         self.assertEqual(ledger.data["blocked_until"], 0)
         self.assertEqual(ledger.data["outage_level"], 0)
 
-    def test_late_retries_wait_twenty_minutes_inside_and_between_rounds(self):
+    def test_queued_attempts_wait_ten_or_fifteen_minutes(self):
         ledger = self.ledger()
         row = ledger.data["rows"][0]
         failure = self.durable.CrawlFailure("Timeout h1", "timeout", retryable=True)
-        for tries, exhausted, seconds in (
-            (11, False, 5), (12, True, 1200), (13, False, 1200), (19, False, 1200),
+        for status, tries, exhausted, seconds in (
+            ("pending", 1, False, 5),
+            ("pending", 4, True, 600),
+            ("retry", 5, False, 600),
+            ("retry", 6, False, 900),
+            ("retry", 8, True, 900),
+            ("retry", 9, False, 900),
         ):
             with self.subTest(tries=tries, exhausted=exhausted):
-                row.update(tries=tries, attempts=1)
+                row.update(status=status, tries=tries, attempts=1)
                 now = time.time()
                 ledger.failed(row, failure, self.policy, exhausted)
                 self.assertAlmostEqual(row["eligible_at"] - now, seconds, delta=1)
+
+    def test_waiting_retry_does_not_block_another_ready_vendor(self):
+        ledger = self.ledger()
+        waiting, ready, pending = ledger.data["rows"]
+        waiting.update(status="retry", tries=6, attempts=2, eligible_at=time.time() + 900)
+        ready.update(status="retry", tries=4)
+        self.assertEqual(ledger.choose(1, 3, False), pending)
+        self.assertEqual(ledger.choose(1, 2, False), ready)
+        self.assertEqual(ledger.choose(1, 1, False), waiting)
+        ready["eligible_at"] = time.time() + 600
+        self.assertEqual(ledger.choose(1, 2, False), ready)
 
     async def test_verification_holds_even_after_reopening(self):
         ledger = self.ledger()
@@ -175,7 +191,7 @@ class DurableCrawlerTests(IsolatedAsyncioTestCase):
         self.assertTrue(row["retry_limit_reached"])
         self.assertFalse(directory.exists())
 
-    async def test_twentieth_attempt_preserves_partial_image_and_retry_after(self):
+    async def test_tenth_attempt_preserves_partial_image_and_retry_after(self):
         self.args.through = 1
         ledger = self.ledger()
         row = ledger.data["rows"][0]

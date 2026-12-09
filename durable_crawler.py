@@ -26,9 +26,10 @@ from crawler_retry import CrawlFailure, RetryPolicy, VendorAttempt, record_vendo
 
 OUTAGE_DELAYS = (300, 900, 1800, 3600)
 RESTART_DELAY = 60
-MAX_VENDOR_TRIES = 20
-LATE_RETRY_START = 12
-LATE_RETRY_DELAY = 20 * 60
+MAX_VENDOR_TRIES = 10
+LATE_RETRY_START = 7
+RETRY_QUEUE_DELAY = 10 * 60
+LATE_RETRY_DELAY = 15 * 60
 
 
 def read_rows(path):
@@ -190,6 +191,7 @@ class Ledger:
             eligible.append(row)
         now = time.time()
         return min(eligible, key=lambda row: (
+            max(0, row["eligible_at"] - now) if row["status"] == "retry" else 0,
             not row["attempts"], row["status"] == "retry", max(0, row["eligible_at"] - now), row["index"],
         ), default=None)
 
@@ -250,7 +252,7 @@ class Ledger:
     def failed(self, row, failure, policy, exhausted):
         now = time.time()
         upstream = failure.status in (429, 503)
-        late_delay = LATE_RETRY_DELAY if row["tries"] >= LATE_RETRY_START else 0
+        queue_delay = LATE_RETRY_DELAY if row["tries"] + 1 >= LATE_RETRY_START else RETRY_QUEUE_DELAY
         server_deadline = now + max(0.0, failure.retry_after - time.monotonic())
         if failure.retry_after:
             self.data["blocked_until"] = max(self.data["blocked_until"], server_deadline)
@@ -264,16 +266,18 @@ class Ledger:
             if self.data["probe_index"] == row["index"]:
                 self.data["probe_index"] = None
         elif not exhausted:
-            wait = late_delay or policy.delay_for(
+            wait = policy.delay_for(
                 row["attempts"] - 1, failure.retry_after, rate_limited=failure.status == 429,
             )
+            if row["status"] == "retry":
+                wait = max(wait, queue_delay)
             row["eligible_at"] = max(server_deadline, now + wait)
         else:
             row["rounds"] += 1
-            level = self.data["outage_level"] if upstream else row["rounds"] - 1
-            wait = late_delay or (
-                OUTAGE_DELAYS[min(level, len(OUTAGE_DELAYS) - 1)] + random.uniform(0, policy.jitter)
-            )
+            wait = queue_delay
+            if upstream:
+                level = self.data["outage_level"]
+                wait = max(wait, OUTAGE_DELAYS[min(level, len(OUTAGE_DELAYS) - 1)] + random.uniform(0, policy.jitter))
             row.update(status="retry", attempts=0, eligible_at=max(server_deadline, now + wait))
             if upstream:
                 self.data.update(outage_level=level + 1, probe_index=row["index"],
@@ -297,12 +301,19 @@ async def run(ledger, config, logger, args):
         ledger.save()
     if not ledger.data["review"]:
         for row in ledger.data["rows"][args.from_index - 1:args.through]:
-            if row["status"] in ("pending", "retry", "manual") and row["tries"] >= MAX_VENDOR_TRIES:
+            if row["status"] in ("pending", "retry") and row["tries"] >= MAX_VENDOR_TRIES:
                 ledger.finish_at_retry_limit(row, logger)
     ledger.update_main_flag()
     policy = RetryPolicy.from_config(config)
+    image_delay = max(config.get("durable_min_delay_between_images_sec", 1.0), config["delay_between_images_sec"])
     single_attempt = {**config, "max_retries": 0, "download_concurrency": 1,
-                      "delay_between_images_sec": max(1.0, config["delay_between_images_sec"])}
+                      "delay_between_images_sec": image_delay}
+    logger.log(f"[DURABLE] Tải tuần tự, nghỉ {image_delay:g}s sau mỗi ảnh.")
+    logger.log(
+        f"[DURABLE] Giới hạn {MAX_VENDOR_TRIES} lượt/quán. "
+        f"Chạy bù chờ {RETRY_QUEUE_DELAY // 60} phút trước lượt 1–{LATE_RETRY_START - 1}, "
+        f"{LATE_RETRY_DELAY // 60} phút trước lượt {LATE_RETRY_START}–{MAX_VENDOR_TRIES}."
+    )
     browser = create_browser_config(profile_dir=args.profile_dir, headless=True, verbose=False)
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -371,7 +382,7 @@ async def run(ledger, config, logger, args):
                     ledger.failed(row, failure, policy, exhausted)
                     if exhausted or not failure.retryable or failure.stop_batch:
                         record_vendor_failure(logger.log_file, vendor, failure.reason, min(row["tries"] - 1, policy.max_retries))
-                    if capped and not failure.stop_batch:
+                    if capped and failure.retryable and not failure.stop_batch:
                         ledger.finish_at_retry_limit(row, logger)
                     if exhausted:
                         current = None
