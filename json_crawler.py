@@ -81,10 +81,16 @@ class CrawlLogger:
 
     def _write(self, text: str, to_console: bool = True, to_file: bool = True) -> None:
         if to_console:
-            print(text, flush=True)
+            try:
+                print(text, flush=True)
+            except OSError:
+                pass
         if to_file:
-            with open(self.log_file, "a", encoding="utf-8") as f:
-                f.write(text + "\n")
+            try:
+                with open(self.log_file, "a", encoding="utf-8") as f:
+                    f.write(text + "\n")
+            except OSError:
+                pass
 
     def log(self, message: str, console: bool = True) -> None:
         now = datetime.now().strftime("%H:%M:%S")

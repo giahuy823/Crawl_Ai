@@ -28,6 +28,7 @@ def sync_directory(path):
 
 def atomic_json(path, data, *, indent=None):
     path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                             prefix=".crawl-ai-", suffix=".tmp", delete=False) as handle:
         temporary = Path(handle.name)
@@ -36,17 +37,20 @@ def atomic_json(path, data, *, indent=None):
             handle.flush()
             os.fsync(handle.fileno())
             handle.close()
-            for attempt in range(5):
+            for attempt in range(12):
                 try:
                     os.replace(temporary, path)
                     break
                 except PermissionError:
-                    if attempt == 4:
+                    if attempt == 11:
                         raise
-                    time.sleep(0.02)
+                    time.sleep(0.04)
             sync_directory(path.parent)
         finally:
-            temporary.unlink(missing_ok=True)
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 @contextmanager
@@ -119,7 +123,10 @@ class Traffic:
             os.fsync(handle.fileno())
 
     def activity(self, phase):
-        atomic_json(self.activity_path, {"phase": phase, "vendor": self.vendor, "at": time.time()})
+        try:
+            atomic_json(self.activity_path, {"phase": phase, "vendor": self.vendor, "at": time.time()})
+        except OSError:
+            pass
 
     @contextmanager
     def transaction(self):
@@ -133,7 +140,7 @@ class Traffic:
 
     def wait_seconds(self):
         state = read_json(self.root / "traffic.json")
-        return max(0, state["until"] - time.time())
+        return max(0, max(state["until"], state["next_request"], state["next_maps"]) - time.time())
 
     async def wait(self):
         await asyncio.sleep(min(5.0, max(0.25, self.wait_seconds())))

@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
@@ -360,3 +361,119 @@ class MultiWorkerTests(TestCase):
         self.assertEqual(manifest["merge"]["status"], "verified")
         self.assertEqual(manifest["merge"]["folders"], 0)
         self.assertEqual(manifest["merge"]["files_after"], 0)
+
+    def test_atomic_json_retries_permission_error_and_preserves_target_on_failure(self):
+        target = self.root / "state.json"
+        atomic_json(target, {"ok": 1})
+
+        real_replace = os.replace
+        attempts = {"count": 0}
+
+        def flaky_replace(src, dst):
+            attempts["count"] += 1
+            if attempts["count"] <= 2:
+                raise PermissionError(13, "Access is denied")
+            return real_replace(src, dst)
+
+        with patch("multi_worker_control.os.replace", side_effect=flaky_replace), patch("multi_worker_control.time.sleep"):
+            atomic_json(target, {"ok": 2})
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"ok": 2})
+        self.assertEqual(attempts["count"], 3)
+
+        with patch("multi_worker_control.os.replace", side_effect=PermissionError(13, "Access is denied")), patch("multi_worker_control.time.sleep"):
+            with self.assertRaises(PermissionError):
+                atomic_json(target, {"ok": 3})
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"ok": 2})
+        self.assertEqual(list(self.root.glob(".crawl-ai-*.tmp")), [])
+
+    def test_activity_and_logger_ignore_oserror_during_shutdown(self):
+        import json_crawler as batch
+
+        self.prepare(1)
+        traffic = Traffic(self.root, 1, 0, 10)
+        logger = batch.CrawlLogger(str(self.root / "workers" / "worker_01" / "logs" / "crawler.log"), overwrite=False)
+
+        with patch("multi_worker_control.atomic_json", side_effect=OSError(22, "Invalid argument")):
+            traffic.activity("idle")
+
+        with patch("builtins.open", side_effect=OSError(22, "Invalid argument")):
+            logger.log("shutdown line", console=False)
+
+    def test_sigbreak_cancels_durable_run_cleanly_without_unhandled_shutdown_error(self):
+        if os.name != "nt":
+            self.skipTest("Windows CTRL_BREAK_EVENT only")
+        import signal
+        import subprocess
+        import sys
+
+        manifest = self.prepare(1)
+        worker = manifest["workers"][0]
+        directory = worker_dir(self.root, worker["id"])
+        script = f"""
+import asyncio, json, signal, sys
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+import durable_crawler as durable
+from multi_worker_control import Traffic, current_traffic
+
+def _handle_break(signum, frame):
+    raise KeyboardInterrupt()
+signal.signal(signal.SIGBREAK, _handle_break)
+
+config = json.loads(open({str(directory / 'config.json')!r}, encoding='utf-8').read())
+logger = durable.batch.CrawlLogger(config['log_file'], overwrite=False)
+ledger = durable.Ledger({str(directory / 'state.json')!r}, config, 1, [], logger)
+args = SimpleNamespace(profile_dir={worker['profile']!r}, from_index=1, through=1, single_pass=False, resume_after_review=False)
+traffic = Traffic(Path({str(self.root)!r}), 1, 0, 10)
+token = current_traffic.set(traffic)
+
+@asynccontextmanager
+async def fake_service(*_a, **_kw):
+    yield object()
+
+async def slow_vendor(*_a, **_kw):
+    print('READY_FOR_BREAK', flush=True)
+    await asyncio.sleep(30)
+    return (True, 0, 0, True, None, None, 0, 0)
+
+try:
+    with patch.object(durable, 'AsyncWebCrawler', fake_service), \\
+         patch.object(durable, 'create_image_http_client', fake_service), \\
+         patch.object(durable.batch, '_process_vendor_with_retry', slow_vendor), \\
+         patch('multi_worker_control.atomic_json', side_effect=OSError(22, 'Invalid argument')):
+        rc = asyncio.run(durable.run(ledger, config, logger, args))
+    sys.exit(rc)
+finally:
+    current_traffic.reset(token)
+"""
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "-c", script],
+            cwd=str(Path(__file__).resolve().parent.parent),
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            ready = False
+            lines = []
+            for _ in range(200):
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                lines.append(line)
+                if "READY_FOR_BREAK" in line:
+                    ready = True
+                    break
+            self.assertTrue(ready, "".join(lines))
+            proc.send_signal(signal.CTRL_BREAK_EVENT)
+            output, _ = proc.communicate(timeout=10)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+
+        self.assertEqual(proc.returncode, 130, output)
+        self.assertNotIn("unhandled exception during asyncio.run() shutdown", output)

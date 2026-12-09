@@ -154,10 +154,20 @@ class Ledger:
                 handle.flush()
                 os.fsync(handle.fileno())
                 handle.close()
-                os.replace(temporary, self.path)
+                for replace_try in range(12):
+                    try:
+                        os.replace(temporary, self.path)
+                        break
+                    except PermissionError:
+                        if replace_try == 11:
+                            raise
+                        time.sleep(0.04)
                 sync_directory(self.path.parent)
             finally:
-                temporary.unlink(missing_ok=True)
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def flag_path(self, row):
         return self.flags / f"vendor-{row['index']}.json"
@@ -380,6 +390,24 @@ async def run(ledger, config, logger, args):
     crawler = None
     current = None
     attempt = VendorAttempt()
+    last_logged_attempt = None
+    loop = asyncio.get_running_loop()
+    main_task = asyncio.current_task(loop)
+    old_sigbreak = None
+    sigbreak_count = 0
+    if os.name == "nt" and hasattr(signal, "SIGBREAK") and main_task is not None:
+        def _on_sigbreak(signum, frame):
+            nonlocal sigbreak_count
+            sigbreak_count += 1
+            if sigbreak_count == 1 and not main_task.done():
+                loop.call_soon_threadsafe(main_task.cancel)
+                return
+            raise KeyboardInterrupt()
+
+        try:
+            old_sigbreak = signal.signal(signal.SIGBREAK, _on_sigbreak)
+        except ValueError:
+            old_sigbreak = None
     async with create_image_http_client(1) as client:
         try:
             while not ledger.data["review"]:
@@ -437,7 +465,10 @@ async def run(ledger, config, logger, args):
                     if traffic:
                         traffic.activity("active")
                     ledger.started(row)
-                    logger.log(f"[DURABLE] Vendor {vendor['stt']} {row['index']}/{args.through}, lượt {row['attempts']}.")
+                    attempt_key = (row["index"], row["attempts"], row["tries"])
+                    if last_logged_attempt != attempt_key:
+                        logger.log(f"[DURABLE] Vendor {vendor['stt']} {row['index']}/{args.through}, lượt {row['attempts']}.")
+                        last_logged_attempt = attempt_key
                     ok, menu, general, empty, error, _, _, _ = await batch._process_vendor_with_retry(
                         crawler, client, vendor, flag, str(ledger.flag_path(row)), f"[{row['index']}/{args.through}]",
                         vendor_dir, single_attempt, logger, attempt_state=attempt,
@@ -452,7 +483,10 @@ async def run(ledger, config, logger, args):
                 finally:
                     if traffic:
                         traffic.release_maps()
-                        traffic.activity("idle")
+                        try:
+                            traffic.activity("idle")
+                        except OSError:
+                            pass
                 if ok:
                     if empty:
                         try:
@@ -491,9 +525,17 @@ async def run(ledger, config, logger, args):
                         logger.log(f"[DURABLE] Vendor {vendor['stt']} cần xác minh: {failure.reason}.")
                 ledger.update_main_flag()
         except asyncio.CancelledError:
-            logger.log("[DURABLE] Đã nhận yêu cầu dừng. Tiến độ nằm trong trạng thái phiên.")
+            try:
+                logger.log("[DURABLE] Đã nhận yêu cầu dừng. Tiến độ nằm trong trạng thái phiên.")
+            except OSError:
+                pass
             return 130
         finally:
+            if old_sigbreak is not None and hasattr(signal, "SIGBREAK"):
+                try:
+                    signal.signal(signal.SIGBREAK, old_sigbreak)
+                except ValueError:
+                    pass
             await batch._close_crawler_safely(stack, args.profile_dir, logger)
     logger.log(f"[DURABLE] {json.dumps(ledger.summary(), ensure_ascii=False)}")
     if ledger.data["blocked_until"] > time.time():
