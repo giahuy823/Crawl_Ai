@@ -75,6 +75,55 @@ class MultiWorkerTests(TestCase):
             pass
         self.assertEqual(one.metrics["captcha"], 1)
 
+    def test_two_maps_slots_overlap_with_staggered_starts(self):
+        self.prepare()
+        one, two, extra = (Traffic(self.root, n, 3.5, 300, maps_slots=2) for n in (1, 2, 2))
+        with patch("multi_worker_control.time.time", return_value=1000.0) as clock:
+            one.reserve_maps()
+            with one.request("maps") as first:
+                with self.assertRaises(TrafficPaused):
+                    two.reserve_maps()
+                clock.return_value = 1003.5
+                two.reserve_maps()
+                with two.request("maps") as second:
+                    clock.return_value = 1007.0
+                    self.assertIsNotNone(one.maps_lease)
+                    self.assertIsNotNone(two.maps_lease)
+                    with self.assertRaises(TrafficPaused):
+                        extra.reserve_maps()
+                    second(None)
+                extra.reserve_maps()
+                extra.release_maps()
+                first(None)
+
+    def test_shared_cooldown_denies_previously_reserved_maps_slot(self):
+        self.prepare()
+        one, two = (Traffic(self.root, n, 3.5, 300, maps_slots=2) for n in (1, 2))
+        one.reserve_maps()
+        two.reserve_maps()
+        with one.request("maps") as result:
+            result(http_failure(503, "900"))
+        with self.assertRaises(TrafficPaused), two.request("maps"):
+            pass
+        self.assertIsNone(two.maps_lease)
+        with self.assertRaises(TrafficPaused), two.request("image"):
+            pass
+        self.assertGreater(two.wait_seconds(), 895)
+
+    def test_captcha_in_one_of_two_active_maps_slots_blocks_the_next_requests(self):
+        self.prepare()
+        one, two = (Traffic(self.root, n, 0, 300, maps_slots=2) for n in (1, 2))
+        one.reserve_maps()
+        two.reserve_maps()
+        with one.request("maps") as first, two.request("maps") as second:
+            first(CrawlFailure("Google CAPTCHA", "blocked", stop_batch=True))
+            second(None)
+        with self.assertRaises(TrafficPaused):
+            two.reserve_maps()
+        with self.assertRaises(TrafficPaused), two.request("image"):
+            pass
+        self.assertEqual(one.metrics["captcha"], 1)
+
     def test_503_cannot_shorten_a_persisted_cooldown(self):
         self.prepare()
         one, two = (Traffic(self.root, n, 0, 300) for n in (1, 2))

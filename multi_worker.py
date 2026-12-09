@@ -233,8 +233,12 @@ def worker_main(root, worker_id, supervisor_pid, acknowledge_review):
     port = worker["cdp_port"]
     port_locks = Path("/tmp") / f"crawl-ai-cdp-{os.getuid()}"
     port_locks.mkdir(mode=0o700, exist_ok=True)
-    spacing = config["delay_between_vendors_sec"] if len(manifest["workers"]) > 1 else 0.0
-    traffic = Traffic(root, worker_id, max(0, spacing), durable.OUTAGE_DELAYS[0])
+    worker_count = len(manifest["workers"])
+    spacing = config["delay_between_vendors_sec"] if worker_count > 1 else 0.0
+    maps_slots = 2 if worker_count == 2 else 1
+    # A zero local delay must not let the two-slot batch fire navigations in a burst.
+    spacing = max(1.0 if maps_slots == 2 else 0.0, spacing)
+    traffic = Traffic(root, worker_id, spacing, durable.OUTAGE_DELAYS[0], maps_slots=maps_slots)
     args = SimpleNamespace(profile_dir=str(profile), cdp_port=port, from_index=1, through=worker["count"],
                            single_pass=False, resume_after_review=acknowledge_review)
     token = current_traffic.set(traffic)

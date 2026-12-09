@@ -28,6 +28,8 @@ def photo(name):
 
 class Fixture(BaseHTTPRequestHandler):
     request_count = {}
+    navigation_delay = 0
+    navigation_windows = []
 
     def log_message(self, *args):
         pass
@@ -42,6 +44,10 @@ class Fixture(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "image/jpeg")
         elif self.path.startswith("/google.com/maps/place/"):
             number = int(self.path.rsplit("/", 1)[-1])
+            if self.navigation_delay:
+                started = time.monotonic()
+                time.sleep(self.navigation_delay)
+                self.navigation_windows.append((number, started, time.monotonic()))
             self.request_count[number] = self.request_count.get(number, 0) + 1
             title = f"Pilot {number}"
             images = "".join(photo(f"pilot-{number}-general-{i}") for i in range(number % 3 + 1))
@@ -110,7 +116,7 @@ httpx.AsyncClient.get = local_get
     return {**os.environ, "PYTHONPATH": str(directory), "PYTHONDONTWRITEBYTECODE": "1"}
 
 
-def run_batch(root, config, vendors, env, workers, crash=False):
+def run_batch(root, config, vendors, env, workers, crash=False, limit=6):
     directory = root / (f"crash-{workers}" if crash else f"batch-{workers}")
     for n in range(1, workers + 1):
         profile = directory / "profiles" / f"chrome_profile_worker_{n:02}"
@@ -119,7 +125,7 @@ def run_batch(root, config, vendors, env, workers, crash=False):
         (profile / ".activated").touch()
     before = psutil.net_io_counters(pernic=True).get("lo")
     cmd = [sys.executable, "multi_worker.py", "--workers", str(workers), "--run-dir", str(directory),
-           "--input", str(vendors), "--config", str(config)]
+           "--input", str(vendors), "--config", str(config), "--limit", str(limit)]
     started = previous_time = time.monotonic()
     peak_rss = peak_cpu = 0
     samples = {}
@@ -172,13 +178,13 @@ def run_batch(root, config, vendors, env, workers, crash=False):
         entry = json.loads(file.read_bytes())
         results[entry["stt"]] = (entry["total_menu_images"], entry["total_general_images"])
     assert report["status"] == "complete" and report["merge"]["files_before"] == report["merge"]["files_after"]
-    assert results == {i: (2, i % 3 + 1) for i in range(1, 7)}, results
+    assert results == {i: (2, i % 3 + 1) for i in range(1, limit + 1)}, results
     photos = sum(sum(value) for value in results.values())
     metrics = report["totals"]
     after = psutil.net_io_counters(pernic=True).get("lo")
     print(json.dumps({
-        "workers": workers, "seconds": round(elapsed, 2), "vendors_per_min": round(6 * 60 / elapsed, 2),
-        "images_per_min": round(photos * 60 / elapsed, 2), "seconds_per_vendor_wall": round(elapsed / 6, 2),
+        "workers": workers, "seconds": round(elapsed, 2), "vendors_per_min": round(limit * 60 / elapsed, 2),
+        "images_per_min": round(photos * 60 / elapsed, 2), "seconds_per_vendor_wall": round(elapsed / limit, 2),
         "images_saved": photos, "image_attempts": metrics["image_attempts"], "process_group_peak_rss_mib": round(peak_rss / 2**20),
         "sampled_peak_cpu_cores": round(peak_cpu, 2),
         "loopback_rx_bytes": after.bytes_recv - before.bytes_recv if before and after else None,
@@ -278,7 +284,16 @@ if __name__ == "__main__":
         settings["durable_min_delay_between_images_sec"] = 0.5
         config.write_text(json.dumps(settings))
         env = pilot_environment(root, address)
-        if "--crash" in sys.argv:
+        if "--maps-overlap" in sys.argv:
+            Fixture.navigation_delay = 10
+            run_batch(root, config, vendors, env, 2, limit=2)
+            windows = Fixture.navigation_windows
+            assert len(windows) == 2 and {window[0] for window in windows} == {1, 2}, windows
+            overlap = min(window[2] for window in windows) - max(window[1] for window in windows)
+            assert overlap > 0, windows
+            print(json.dumps({"maps_peak": 2, "maps_overlap_seconds": round(overlap, 2),
+                              "unique_vendors": 2}), flush=True)
+        elif "--crash" in sys.argv:
             run_batch(root, config, vendors, env, 2, crash=True)
         elif "--supervisor-crash" in sys.argv:
             check_supervisor_restart(root, config, vendors, env)
