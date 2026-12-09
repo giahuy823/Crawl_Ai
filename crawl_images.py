@@ -16,7 +16,7 @@ from crawler_retry import CrawlFailure, RetryPolicy, VendorAttempt, connection_f
 # ==============================================================================
 # 1. CẤU HÌNH HỆ THỐNG
 # ==============================================================================
-TARGET_URL = "https://www.google.com/maps/place/SIRYANO+Restaurant+%26+Cafe+(HALAL)/@10.7892935,106.6971549,17z/data=!4m15!1m8!3m7!1s0x317529b60a171b21:0x8b22687aed78d501!2sSIRYANO+Restaurant+%26+Cafe+(HALAL)!8m2!3d10.7892882!4d106.6997352!10e9!16s%2Fg%2F11ykp32qxt!3m5!1s0x317529b60a171b21:0x8b22687aed78d501!8m2!3d10.7892882!4d106.6997352!16s%2Fg%2F11ykp32qxt?authuser=0&hl=en&entry=ttu&g_ep=EgoyMDI2MTEyMy4wIKXMDSoASAFQAw%3D%3D"
+TARGET_URL = "https://www.google.com/maps/place/Nh%C3%A0+H%C3%A0ng+Nh%E1%BA%ADt+B%E1%BA%A3n+Kyoto+Sachi/@21.0125122,105.7909129,17z/data=!3m1!4b1!4m6!3m5!1s0x3135ab0015013737:0x1290e5dd6fc8c097!8m2!3d21.0125072!4d105.7934932!16s%2Fg%2F11xp6hfbnn?authuser=0&hl=en&entry=ttu&g_ep=EgoyMDI2MTIwMi4wIKXMDSoASAFQAw%3D%3D"
 SAVE_DIR = "downloaded_images"
 MAX_GENERAL_IMAGES = 25
 PROFILE_DIR = os.path.abspath("./chrome_profile")

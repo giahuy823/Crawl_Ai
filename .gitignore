@@ -6,6 +6,7 @@
 /chrome_profile/
 /data/logs/
 /data/progress/
+/data/input/
 
 # Generated audits, reports and exports
 /audit/
@@ -32,3 +33,5 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .venv/
+venv/
+*.backup
