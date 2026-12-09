@@ -30,6 +30,7 @@ from multi_worker_control import TrafficPaused, current_traffic, exclusive_lock,
 OUTAGE_DELAYS = (300, 900, 1800, 3600)
 RESTART_DELAY = 60
 MAX_VENDOR_TRIES = 4
+GALLERY_UNAVAILABLE_MAX_TRIES = 3
 LATE_RETRY_START = 3
 RETRY_QUEUE_DELAY = 25
 LATE_RETRY_DELAY = 30
@@ -369,7 +370,7 @@ async def run(ledger, config, logger, args):
                       "delay_between_images_sec": image_delay}
     logger.log(f"[DURABLE] Tải tuần tự, nghỉ {image_delay:g}s sau mỗi ảnh.")
     logger.log(
-        f"[DURABLE] Giới hạn {MAX_VENDOR_TRIES} lượt/quán. "
+        f"[DURABLE] Giới hạn {MAX_VENDOR_TRIES} lượt/quán ({GALLERY_UNAVAILABLE_MAX_TRIES} lượt nếu chưa mở được thư viện). "
         f"Chạy bù lỗi thường chờ {RETRY_QUEUE_DELAY}s (lượt 1–{LATE_RETRY_START - 1}), "
         f"{LATE_RETRY_DELAY}s (lượt {LATE_RETRY_START}–{MAX_VENDOR_TRIES}); 429/503 tối thiểu {OUTAGE_DELAYS[0] // 60} phút."
     )
@@ -504,7 +505,8 @@ async def run(ledger, config, logger, args):
                     await asyncio.sleep(max(0, delay))
                 else:
                     failure = attempt.failure or CrawlFailure(error or "Không có kết quả", "scrape_error")
-                    capped = row["tries"] >= MAX_VENDOR_TRIES
+                    max_tries = GALLERY_UNAVAILABLE_MAX_TRIES if failure.error_type == "incomplete_page" else MAX_VENDOR_TRIES
+                    capped = row["tries"] >= max_tries
                     exhausted = row["attempts"] > policy.max_retries or capped
                     ledger.failed(row, failure, policy, exhausted)
                     if traffic and failure.status in (429, 503):

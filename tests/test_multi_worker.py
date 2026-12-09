@@ -477,3 +477,164 @@ finally:
 
         self.assertEqual(proc.returncode, 130, output)
         self.assertNotIn("unhandled exception during asyncio.run() shutdown", output)
+
+    def test_from_index_with_limit_dotted_stt_retry_spacing_resume_and_merge(self):
+        import durable_crawler as durable
+        from PIL import Image
+
+        vendors = []
+        for idx in range(1, 16):
+            stt = "12.1" if idx == 13 else str(idx if idx < 13 else idx - 1)
+            vendors.append({
+                "stt": stt,
+                "title": f"Quán {stt}",
+                "url": f"https://maps.google.com/?cid={9000 + idx}",
+            })
+        self.source.write_text(json.dumps(vendors, ensure_ascii=False), encoding="utf-8")
+
+        manifest = prepare(self.root, SimpleNamespace(
+            config=self.config, input=self.source, workers=2, limit=4, from_index=11, profiles_dir=None
+        ))
+        self.assertEqual(manifest["from_index"], 11)
+        self.assertEqual(manifest["total"], 4)
+
+        w1_assign = json.loads((self.root / manifest["workers"][0]["assignments"]).read_text(encoding="utf-8"))
+        w2_assign = json.loads((self.root / manifest["workers"][1]["assignments"]).read_text(encoding="utf-8"))
+        self.assertEqual([a["source_index"] for a in w1_assign], [11, 12])
+        self.assertEqual([a["local_index"] for a in w1_assign], [1, 2])
+        self.assertEqual([a["source_index"] for a in w2_assign], [13, 14])
+        self.assertEqual([a["local_index"] for a in w2_assign], [1, 2])
+        self.assertEqual(w2_assign[0]["vendor"]["stt"], "12.1")
+        self.assertEqual(w2_assign[0]["output_name"], "000013 - Quán 12.1")
+
+        # Worker 1 completes its 2 vendors (source_index 11, 12) normally
+        for entry in w1_assign:
+            out_dir = self.root / "merged" / entry["output_name"]
+            image = out_dir / "general" / "general_01.webp"
+            image.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (16, 16)).save(image)
+            atomic_json(image.parent / "general_images_info.json", [
+                {"url": f"https://example.test/{entry['vendor']['stt']}", "file_name": image.name}
+            ])
+            atomic_json(out_dir / "vendor_info.json", {
+                "stt": entry["vendor"]["stt"], "target_url": entry["vendor"]["url"], "total_general_images": 1
+            })
+        atomic_json(worker_dir(self.root, 1) / "state.json", {
+            "rows": [{"index": a["local_index"], "vendor": a["vendor"], "status": "done"} for a in w1_assign]
+        })
+
+        # Worker 2 hits timeout + 503 on first pass, persists retry state & cooldown, then resumes
+        w2_dir = worker_dir(self.root, 2)
+        config = json.loads((w2_dir / "config.json").read_text(encoding="utf-8"))
+        logger = durable.batch.CrawlLogger(config["log_file"], overwrite=False)
+        ledger = durable.Ledger(w2_dir / "state.json", config, 2, [], logger)
+        args = SimpleNamespace(profile_dir=manifest["workers"][1]["profile"], from_index=1, through=2,
+                               single_pass=True, resume_after_review=False)
+        traffic = Traffic(self.root, 2, spacing=2.0, cooldown=30.0, maps_slots=2)
+
+        @asynccontextmanager
+        async def fake_service(*_a, **_kw):
+            yield object()
+
+        async def fail_then_ok(_crawler, _client, vendor, flag, flag_file, _prefix, vendor_dir, _cfg, _logger, *, attempt_state=None):
+            if not hasattr(fail_then_ok, "calls"):
+                fail_then_ok.calls = 0
+            fail_then_ok.calls += 1
+            if fail_then_ok.calls == 1:
+                attempt_state.failure = http_failure(503, "350")
+                return (False, 0, 0, False, "HTTP 503", None, 0, 0)
+            out_dir = Path(vendor_dir)
+            image = out_dir / "general" / "general_01.webp"
+            image.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (16, 16)).save(image)
+            atomic_json(image.parent / "general_images_info.json", [
+                {"url": f"https://example.test/{vendor['stt']}", "file_name": image.name}
+            ])
+            atomic_json(out_dir / "vendor_info.json", {
+                "stt": vendor["stt"], "target_url": vendor["url"], "total_general_images": 1
+            })
+            flag["current_menu_done"] = True
+            flag["current_general_done"] = True
+            durable.batch.save_flag(flag_file, flag)
+            return (True, 0, 1, False, None, None, 0, 0)
+
+        token = current_traffic.set(traffic)
+        try:
+            with (patch.object(durable, "AsyncWebCrawler", fake_service),
+                  patch.object(durable, "create_image_http_client", fake_service),
+                  patch.object(durable.batch, "_process_vendor_with_retry", fail_then_ok)):
+                rc1 = asyncio.run(durable.run(ledger, config, logger, args))
+            self.assertEqual(rc1, 0)
+            self.assertGreater(traffic.wait_seconds(), 0.0)
+
+            saved_state = json.loads((w2_dir / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_state["rows"][0]["status"], "pending")
+            self.assertEqual(saved_state["rows"][0]["attempts"], 1)
+            self.assertEqual(saved_state["rows"][0]["vendor"]["stt"], "12.1")
+            self.assertEqual(saved_state["rows"][0]["tries"], 1)
+            self.assertGreater(saved_state["blocked_until"], 0.0)
+            ckpt = json.loads((w2_dir / "checkpoint.json").read_text(encoding="utf-8"))
+            self.assertEqual(ckpt["current_stt"], "12.1")
+
+            # Resume after cooldown clears
+            saved_state["blocked_until"] = 0.0
+            saved_state["rows"][0]["eligible_at"] = 0.0
+            atomic_json(w2_dir / "state.json", saved_state)
+            atomic_json(self.root / "traffic.json", {"until": 0, "next_maps": 0, "next_request": 0, "recovery": False, "review": None, "reason": None, "worker": None})
+
+            ledger2 = durable.Ledger(w2_dir / "state.json", config, 2, [], logger)
+            args2 = SimpleNamespace(profile_dir=manifest["workers"][1]["profile"], from_index=1, through=2,
+                                    single_pass=False, resume_after_review=False)
+            with (patch.object(durable, "AsyncWebCrawler", fake_service),
+                  patch.object(durable, "create_image_http_client", fake_service),
+                  patch.object(durable.batch, "_process_vendor_with_retry", fail_then_ok)):
+                rc2 = asyncio.run(durable.run(ledger2, config, logger, args2))
+            self.assertEqual(rc2, 0)
+        finally:
+            current_traffic.reset(token)
+
+        merge_output(self.root, manifest)
+        self.assertEqual(manifest["status"], "complete")
+        self.assertEqual(manifest["merge"]["status"], "verified")
+        self.assertEqual(manifest["merge"]["folders"], 4)
+
+    def test_cli_rejects_from_index_on_resume(self):
+        import subprocess
+        import sys
+
+        proc = subprocess.run(
+            [sys.executable, "multi_worker.py", "--resume", "--from-index", "50"],
+            cwd=str(Path(__file__).resolve().parent.parent),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("--from-index", proc.stderr)
+
+    def test_terminal_formatter_filters_noise_and_formats_events(self):
+        from multi_worker import _format_worker_terminal_line
+
+        self.assertIsNone(_format_worker_terminal_line(1, "=" * 72))
+        self.assertIsNone(_format_worker_terminal_line(1, "  Crawl4AI Cloud is live: the same crawler, hosted."))
+        self.assertIsNone(_format_worker_terminal_line(1, "SUCCESS: The process with PID 1234 has been terminated."))
+        self.assertIsNone(_format_worker_terminal_line(1, "[16:26:52] [DURABLE] Tải tuần tự, nghỉ 1s sau mỗi ảnh."))
+        self.assertIsNone(_format_worker_terminal_line(1, "[16:26:52] [DURABLE] Đã xóa thư mục 0 ảnh của vendor 7."))
+        self.assertIsNone(_format_worker_terminal_line(1, '[16:26:52] [DURABLE] {"done": 1, "empty": 0}'))
+
+        self.assertEqual(
+            _format_worker_terminal_line(1, "[16:26:57] [DURABLE] Vendor 12.1 1/50, lượt 1."),
+            "[W1 16:26:57] ▶ Vendor 12.1 (1/50) | Lượt 1",
+        )
+        self.assertEqual(
+            _format_worker_terminal_line(2, "[16:27:11] [DURABLE] Vendor 1 hoàn tất (Menu +2, General +5, 0 ảnh=False)."),
+            "[W2 16:27:11] ✓ Vendor 1 xong | Menu +2, General +5",
+        )
+        self.assertEqual(
+            _format_worker_terminal_line(2, "[16:27:11] [DURABLE] Vendor 1 hoàn tất (Menu +0, General +0, 0 ảnh=True)."),
+            "[W2 16:27:11] ○ Vendor 1 xong | 0 ảnh (bỏ qua)",
+        )
+        self.assertEqual(
+            _format_worker_terminal_line(1, "[16:30:29] [DURABLE] Chờ 5.4s trước vendor 7."),
+            "[W1 16:30:29] ⏳ Chờ 5.4s (vendor 7)",
+        )

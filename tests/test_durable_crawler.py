@@ -218,3 +218,34 @@ class DurableCrawlerTests(IsolatedAsyncioTestCase):
         self.assertEqual(photo.read_bytes(), original)
         self.assertGreaterEqual(final.data["blocked_until"] - time.time(), 1798)
         self.assertIsNone(final.data["probe_index"])
+
+    async def test_incomplete_page_caps_at_three_tries_while_other_errors_keep_four(self):
+        self.args.through = 2
+        ledger = self.ledger()
+        max_attempts = self.config["max_retries"]
+        ledger.data["rows"][0].update(status="retry", attempts=max_attempts, tries=self.durable.GALLERY_UNAVAILABLE_MAX_TRIES - 1)
+        ledger.data["rows"][1].update(status="retry", attempts=max_attempts, tries=self.durable.GALLERY_UNAVAILABLE_MAX_TRIES - 1)
+        ledger.save()
+
+        async def fail_by_vendor(_crawler, _client, vendor, *_args, attempt_state, **_kwargs):
+            if str(vendor["stt"]) == "1":
+                attempt_state.failure = self.durable.CrawlFailure(
+                    "Chưa mở được thư viện ảnh của nhà hàng", "incomplete_page", retryable=True,
+                )
+            else:
+                attempt_state.failure = self.durable.CrawlFailure(
+                    "Timeout 60000ms", "timeout", retryable=True,
+                )
+            return False, 0, 0, False, attempt_state.failure.reason, None, 0, 0.0
+
+        self.args.single_pass = True
+        await self.fake_run(ledger, AsyncMock(side_effect=fail_by_vendor))
+
+        final = self.ledger()
+        row1, row2 = final.data["rows"][0], final.data["rows"][1]
+        self.assertEqual(row1["status"], "empty")
+        self.assertEqual(row1["tries"], self.durable.GALLERY_UNAVAILABLE_MAX_TRIES)
+        self.assertTrue(row1["retry_limit_reached"])
+        self.assertEqual(row2["status"], "retry")
+        self.assertEqual(row2["tries"], self.durable.GALLERY_UNAVAILABLE_MAX_TRIES)
+        self.assertFalse(row2.get("retry_limit_reached", False))

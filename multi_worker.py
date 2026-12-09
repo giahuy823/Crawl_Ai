@@ -76,9 +76,9 @@ def place_keys(url):
     return ids | {("url", host, parts.port, path, canonical)}
 
 
-def partition(vendors, workers):
+def partition(vendors, workers, *, start_index=1):
     unique, duplicates, seen = [], [], {}
-    for source_index, vendor in enumerate(vendors, 1):
+    for source_index, vendor in enumerate(vendors, start_index):
         keys = place_keys(vendor["url"])
         matches = {seen[key] for key in keys if key in seen}
         if len(matches) > 1:
@@ -118,8 +118,14 @@ def source_config(args):
     vendors, invalid = batch.load_and_validate_vendors(
         str(args.input), SimpleNamespace(log=lambda message: print(message, file=sys.stderr))
     )
-    if args.limit is not None:
-        vendors = vendors[:args.limit]
+    from_index = getattr(args, "from_index", None) or 1
+    if from_index < 1:
+        raise ValueError("--from-index phải >= 1.")
+    if from_index > len(vendors):
+        raise ValueError(f"--from-index ({from_index}) vượt quá số vendor hợp lệ ({len(vendors)}).")
+    start = from_index - 1
+    end = start + args.limit if args.limit is not None else None
+    vendors = vendors[start:end]
     for vendor in vendors:
         name = batch.sanitize_vendor_name(vendor["title"])
         if name in (".", "..") or "\0" in name:
@@ -156,10 +162,11 @@ def prepare(root, args):
             raw_input = Path(raw_cfg["input_json"])
             args.input = raw_input if raw_input.is_absolute() else (REPO / raw_input)
     input_before = digest(args.input) if args.input and args.input.is_file() else None
+    from_index = getattr(args, "from_index", None) or 1
     config, vendors, invalid = source_config(args)
     if digest(args.input) != input_before:
         raise ValueError("Danh sách nguồn thay đổi trong lúc đọc.")
-    groups, duplicates = partition(vendors, args.workers)
+    groups, duplicates = partition(vendors, args.workers, start_index=from_index)
     if args.profiles_dir is not None:
         profiles = args.profiles_dir
     elif (root / "profiles").is_dir():
@@ -211,7 +218,7 @@ def prepare(root, args):
     atomic_json(root / "traffic.json", traffic)
     manifest = {
         "version": VERSION, "batch_id": root.name, "started_at": time.time(), "source": str(args.input),
-        "source_sha256": input_before, "total": len(vendors), "invalid": invalid, "duplicates": duplicates,
+        "source_sha256": input_before, "from_index": from_index, "total": len(vendors), "invalid": invalid, "duplicates": duplicates,
         "worker_count": len(manifests), "workers": manifests, "status": "ready", "merge": {"status": "pending"},
     }
     if direct:
@@ -587,6 +594,58 @@ def merge_output(root, manifest):
     atomic_json(root / "manifest.json", manifest)
 
 
+_TERMINAL_NOISE_RE = re.compile(
+    r"^(?:"
+    r"={20,}|"
+    r"\s*Crawl4AI Cloud is live:.*|"
+    r"\s*1,000 free credits every month.*|"
+    r"\s*Get a key in 10 seconds:.*|"
+    r"\s*The library stays open source.*|"
+    r"SUCCESS: The process with PID \d+.*|"
+    r"ERROR: The process with PID \d+.*|"
+    r"Reason: There is no running instance of the task\.?"
+    r")$"
+)
+_DURABLE_LINE_RE = re.compile(r"^\[(\d{2}:\d{2}:\d{2})\] \[DURABLE\] (.+)$")
+
+
+def _format_worker_terminal_line(number, raw_line):
+    line = raw_line.rstrip("\r\n")
+    if not line.strip() or _TERMINAL_NOISE_RE.match(line):
+        return None
+    matched = _DURABLE_LINE_RE.match(line)
+    if not matched:
+        return f"[W{number}] {line}"
+    ts, body = matched.groups()
+    if (
+        body.startswith("Tải tuần tự, nghỉ ")
+        or body.startswith("Giới hạn ")
+        or body.startswith("Đã xóa thư mục 0 ảnh của vendor ")
+        or (body.startswith("{") and body.endswith("}"))
+    ):
+        return None
+    if m := re.match(r"^Vendor (.+?) (\d+/\d+), lượt (\d+)\.$", body):
+        stt, pos, attempt = m.groups()
+        return f"[W{number} {ts}] ▶ Vendor {stt} ({pos}) | Lượt {attempt}"
+    if m := re.match(r"^Vendor (.+?) hoàn tất \(Menu \+(\d+), General \+(\d+), 0 ảnh=(True|False)\)\.$", body):
+        stt, menu, general, empty = m.groups()
+        if empty == "True":
+            return f"[W{number} {ts}] ○ Vendor {stt} xong | 0 ảnh (bỏ qua)"
+        return f"[W{number} {ts}] ✓ Vendor {stt} xong | Menu +{menu}, General +{general}"
+    if m := re.match(r"^Vendor (.+?) đã xử lý \((.+?)\) sau (\d+) lượt thử\.$", body):
+        stt, result, tries = m.groups()
+        return f"[W{number} {ts}] ⚠ Vendor {stt} | {result} sau {tries} lượt"
+    if m := re.match(r"^Chờ ([\d.]+s) trước vendor (.+?)\.$", body):
+        delay, stt = m.groups()
+        return f"[W{number} {ts}] ⏳ Chờ {delay} (vendor {stt})"
+    if body.startswith("Đã nhận yêu cầu dừng."):
+        return f"[W{number} {ts}] ■ Đã nhận lệnh dừng, đã lưu tiến độ."
+    if m := re.match(r"^Vendor (.+?) cần xác minh: (.+)\.$", body):
+        stt, reason = m.groups()
+        return f"[W{number} {ts}] ! Vendor {stt} cần xác minh: {reason}"
+    return f"[W{number} {ts}] {body}"
+
+
 def supervise(root, manifest, selected, lock, acknowledge_review):
     from durable_crawler import RESTART_DELAY
 
@@ -610,9 +669,37 @@ def supervise(root, manifest, selected, lock, acknowledge_review):
             traffic["review"] = None
     stop_path.unlink(missing_ok=True)
     active, restart_at, failures = {}, {}, Counter()
-    log_paths, log_offsets, log_remainders = {}, {}, {}
+    log_paths, log_offsets, log_remainders, last_printed = {}, {}, {}, {}
+    last_reported_finished = -1
     signalled = {}
     stopping = False
+
+    def _print_overall_progress():
+        nonlocal last_reported_finished
+        try:
+            totals = progress(root, manifest)["totals"]
+        except OSError:
+            return
+        finished = totals["finished"]
+        assigned = totals["assigned"]
+        if finished == last_reported_finished:
+            return
+        last_reported_finished = finished
+        pct = int((finished * 100) / assigned) if assigned else 100
+        print(
+            f"[Tiến độ] {finished}/{assigned} ({pct}%) | Thành công: {totals['done']} | "
+            f"Rỗng: {totals['empty']} | Còn lại: {totals['unfinished']}",
+            flush=True,
+        )
+
+    def _emit_worker_line(number, raw_line):
+        formatted = _format_worker_terminal_line(number, raw_line)
+        if not formatted or last_printed.get(number) == formatted:
+            return
+        last_printed[number] = formatted
+        print(formatted, flush=True)
+        if any(marker in formatted for marker in ("✓ Vendor ", "○ Vendor ", "⚠ Vendor ")):
+            _print_overall_progress()
 
     def _drain_worker_logs(number, *, flush_partial=False):
         path = log_paths.get(number)
@@ -633,13 +720,9 @@ def supervise(root, manifest, selected, lock, acknowledge_review):
                 rem = lines.pop()
             log_remainders[number] = rem
             for raw in lines:
-                line = raw.rstrip("\r\n")
-                if line:
-                    print(f"[W{number}] {line}", flush=True)
+                _emit_worker_line(number, raw)
         if flush_partial and log_remainders.get(number):
-            line = log_remainders.pop(number).rstrip("\r\n")
-            if line:
-                print(f"[W{number}] {line}", flush=True)
+            _emit_worker_line(number, log_remainders.pop(number))
 
     def request_stop(signum, frame):
         nonlocal stopping
@@ -660,6 +743,12 @@ def supervise(root, manifest, selected, lock, acknowledge_review):
         atomic_json(manifest_path, manifest)
 
     save()
+    print(
+        f"=== Multi-Worker ({manifest['batch_id']}) | {len(selected)} worker | "
+        f"Từ index {manifest.get('from_index', 1)} | Tổng {manifest['total']} quán ===",
+        flush=True,
+    )
+    _print_overall_progress()
     try:
         while active or waiting:
             new_review = read_json(root / "traffic.json")["review"]
@@ -687,6 +776,7 @@ def supervise(root, manifest, selected, lock, acknowledge_review):
                 env = {
                     **os.environ,
                     "CRAWL4_AI_BASE_DIRECTORY": str(directory / "cache"),
+                    "CRAWL4AI_NO_CLOUD_NOTICE": "1",
                     "PYTHONUTF8": "1",
                     "PYTHONIOENCODING": "utf-8",
                 }
@@ -828,11 +918,14 @@ def main():
     parser.add_argument("--config", type=lambda value: Path(value).resolve(), default=REPO / "config/crawler_config.json")
     parser.add_argument("--profiles-dir", type=Path)
     parser.add_argument("--limit", type=int, help="Giới hạn số vendor hợp lệ trước khi loại trùng.")
+    parser.add_argument("--from-index", type=int, default=None, help="Vị trí bắt đầu theo thứ tự vendor hợp lệ trong JSON (từ 1, chỉ dùng với --workers).")
     parser.add_argument("--worker-id", type=int, choices=(1, 2, 3))
     parser.add_argument("--acknowledge-review", action="store_true")
     args = parser.parse_args()
     if (args.limit is not None and args.limit < 1) or (args.worker_id and not args.resume):
         parser.error("--limit phải dương. --worker-id chỉ dùng với --resume.")
+    if args.from_index is not None and (args.from_index < 1 or not args.workers):
+        parser.error("--from-index phải >= 1 và chỉ dùng khi khởi tạo phiên mới với --workers.")
     if args.acknowledge_review and not (args.resume or args._worker):
         parser.error("--acknowledge-review chỉ dùng khi khôi phục sau xác minh.")
     try:
