@@ -245,7 +245,7 @@ class MultiWorkerTests(TestCase):
     def test_merge_checks_identity_indexes_and_duplicate_names(self):
         from PIL import Image
 
-        manifest = self.prepare(2)
+        manifest = self.prepare(3)
         for worker in manifest["workers"]:
             directory = worker_dir(self.root, worker["id"])
             assignments = json.loads((self.root / worker["assignments"]).read_text())
@@ -273,3 +273,55 @@ class MultiWorkerTests(TestCase):
         bad.write_bytes(b"invalid")
         with self.assertRaises(ValueError):
             merge_output(self.root, manifest)
+
+    def test_direct_output_validates_two_worker_assignments_and_checksums(self):
+        from PIL import Image
+
+        manifest = self.prepare(2)
+        merged = self.root / "merged"
+        for worker in manifest["workers"]:
+            directory = worker_dir(self.root, worker["id"])
+            assignments = json.loads((self.root / worker["assignments"]).read_text())
+            rows = []
+            for assignment in assignments:
+                vendor = assignment["vendor"]
+                out = merged / assignment["output_name"]
+                image = out / "general" / "general_01.webp"
+                image.parent.mkdir(parents=True)
+                Image.new("RGB", (16, 16)).save(image)
+                atomic_json(image.parent / "general_images_info.json", [
+                    {"url": f"https://example.test/{vendor['stt']}", "file_name": image.name}
+                ])
+                atomic_json(out / "vendor_info.json", {"stt": vendor["stt"], "target_url": vendor["url"],
+                                                      "total_general_images": 1})
+                rows.append({"index": assignment["local_index"], "vendor": vendor, "status": "done"})
+            atomic_json(directory / "state.json", {"rows": rows})
+            self.assertFalse((directory / "output").exists())
+        rows[0]["status"] = "retry"
+        atomic_json(directory / "state.json", {"rows": rows})
+        with self.assertRaisesRegex(ValueError, "chưa chốt"):
+            merge_output(self.root, manifest)
+        rows[0]["status"] = "done"
+        atomic_json(directory / "state.json", {"rows": rows})
+        merge_output(self.root, manifest)
+        self.assertEqual(manifest["merge"]["folders"], 3)
+        self.assertEqual(manifest["merge"]["status"], "verified")
+        merge_output(self.root, manifest)
+        Image.new("RGB", (16, 16), "red").save(image)
+        with self.assertRaisesRegex(ValueError, "khác kết quả đã xác minh"):
+            merge_output(self.root, manifest)
+        self.assertEqual(manifest["status"], "verification_failed")
+
+    def test_direct_empty_vendor_may_have_only_empty_group_directories(self):
+        manifest = self.prepare(2)
+        for worker in manifest["workers"]:
+            directory = worker_dir(self.root, worker["id"])
+            assignments = json.loads((self.root / worker["assignments"]).read_text())
+            rows = []
+            for assignment in assignments:
+                (self.root / "merged" / assignment["output_name"] / "general").mkdir(parents=True)
+                rows.append({"index": assignment["local_index"], "vendor": assignment["vendor"], "status": "empty"})
+            atomic_json(directory / "state.json", {"rows": rows})
+        merge_output(self.root, manifest)
+        self.assertEqual(manifest["status"], "complete")
+        self.assertEqual(manifest["merge"]["files_after"], 0)

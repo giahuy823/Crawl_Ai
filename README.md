@@ -257,16 +257,17 @@ Với mỗi lệnh, đăng nhập Google trong Chromium vừa mở và hoàn t�
 
 | Đường dẫn bên trong `RUN_DIR` | Nội dung |
 | --- | --- |
-| `assignments/worker_01.json`, `assignments/worker_02.json` | Phân công gồm STT, vị trí nguồn và vị trí riêng của từng worker |
+| `assignments/worker_01.json`, `assignments/worker_02.json` | Phân công gồm STT, vị trí nguồn, vị trí riêng và tên thư mục đích của từng quán trong phiên 2 worker mới |
 | `workers/worker_01/vendors.json`, `workers/worker_02/vendors.json` | Danh sách mỗi worker thực sự đọc |
 | `workers/worker_0N/checkpoint.json` | Cờ tiến độ chung của worker |
 | `workers/worker_0N/state.flags/vendor-<vị trí>.json` | Cờ chi tiết của từng quán theo vị trí riêng |
 | `workers/worker_0N/state.json` | Kết quả từng quán và hàng chạy bù, với `status: retry` và `eligible_at` là thời điểm sớm nhất có thể thử lại |
-| `workers/worker_0N/logs/`, `workers/worker_0N/output/` | Nhật ký và ảnh của worker |
+| `workers/worker_0N/logs/` | Nhật ký riêng của từng worker |
 | `manifest.json`, `traffic.json` | Cấu hình phiên, trạng thái worker, cooldown chung và yêu cầu xác minh |
-| `merged/` | Bản sao bộ ảnh đã được kiểm tra sau khi cả phiên hoàn tất |
+| `merged/` | Nơi chứa ảnh chính của phiên 2 worker mới |
+| `merged-checksums.json` | Kích thước và SHA-256 của ảnh và metadata sau khi phiên ghi trực tiếp được xác minh |
 
-`worker_0N` là `worker_01`, `worker_02` hoặc `worker_03`. Supervisor kiểm tra danh tính quán, chỉ mục và nội dung ảnh khi hợp nhất. Quán trùng tên thư mục được thêm hậu tố STT hoặc vị trí. `merged/` giữ một bản sao ảnh, vì vậy cần tính cả dung lượng của thư mục này. Thư mục `data/multi_worker/` được Git bỏ qua, gồm profile đăng nhập, checkpoint, log và ảnh của các ví dụ trên.
+`worker_0N` là `worker_01`, `worker_02` hoặc `worker_03`. Với phiên 2 worker mới, supervisor chốt thư mục từng quán theo tên và vị trí nguồn để tránh ghi trùng. Ảnh được ghi thẳng vào `merged/` trong lúc chạy. Chỉ dùng thư mục này như bộ kết quả hoàn chỉnh khi `--status` báo `complete` và `merge.status` là `verified`. Phiên đã tạo theo cấu trúc cũ và phiên 1 hoặc 3 worker vẫn lưu trong `workers/worker_0N/output/` rồi sao chép khi hợp nhất. Thư mục `data/multi_worker/` được Git bỏ qua, gồm profile đăng nhập, checkpoint, log và ảnh của các ví dụ trên.
 
 ### 4. Theo dõi, dừng và chạy tiếp
 
@@ -285,7 +286,7 @@ RUN_DIR="$PWD/data/multi_worker/pilot-2"
 ./.venv/bin/python multi_worker.py --run-dir "$RUN_DIR" --resume
 ```
 
-`--resume` đọc phân công và cấu hình đã lưu. Giữ nguyên thư mục phiên, profile và các tệp do supervisor tạo. Quán đang chờ chạy bù vẫn thuộc worker ban đầu. Giới hạn là **10 lượt/quán**. Các lượt thuộc hàng chạy bù chờ **10 phút** ở nhóm lượt 1–6 và **15 phút** ở nhóm lượt 7–10. Nếu có `Retry-After` hoặc cooldown chung, crawler có thể phải chờ lâu hơn. `--resume --worker-id 2` chỉ tiếp tục phần của worker 02 sau khi supervisor cũ đã thoát. `--merge` có thể dùng để kiểm tra lại kết quả đã hợp nhất.
+`--resume` đọc phân công và cấu hình đã lưu. Giữ nguyên thư mục phiên, profile và các tệp do supervisor tạo. Quán đang chờ chạy bù vẫn thuộc worker ban đầu và dùng lại ảnh hợp lệ trong chỉ mục. Giới hạn là **10 lượt/quán**. Các lượt thuộc hàng chạy bù chờ **10 phút** ở nhóm lượt 1–6 và **15 phút** ở nhóm lượt 7–10. Nếu có `Retry-After` hoặc cooldown chung, crawler có thể phải chờ lâu hơn. `--resume --worker-id 2` chỉ tiếp tục phần của worker 02 sau khi supervisor cũ đã thoát. Với phiên ghi trực tiếp, `--merge` xác minh lại `merged/` tại chỗ sau khi mọi quán đã chốt.
 
 Nếu Google yêu cầu xác minh, xem worker nào được ghi trong `traffic.json`. Đợi cả phiên dừng, mở lại đúng profile bằng `login_account.py`, hoàn tất xác minh, đóng Chromium rồi dùng `--resume --acknowledge-review` trên cùng `RUN_DIR`.
 
@@ -306,7 +307,7 @@ Dùng **thư mục phiên mới** vì số worker và phân công đã được 
 
 Với 10 địa điểm duy nhất, phiên ba worker chia **4–3–3**. Nhánh này cho phép tối đa **hai lượt mở và thu thập URL Maps đồng thời** ở chế độ đúng 2 worker. Chế độ 1 hoặc 3 worker dùng **một lượt Maps tại một thời điểm**. Với cấu hình mặc định, hai lần bắt đầu mở Maps trong phiên 2 worker cách nhau ít nhất **3,5 giây**. Mỗi worker tải ảnh tuần tự. HTTP 429, HTTP 503 và `Retry-After` dùng cooldown chung cho cả phiên. Mọi profile trên cùng máy vẫn có thể dùng chung IP.
 
-Dùng `./.venv/bin/python tests/run_multi_worker_pilot.py --maps-overlap` để kiểm tra hai lượt tải trang chồng thời gian với dữ liệu giả lập trên máy. Multi-worker tạo một phiên riêng. Để tiếp tục lô cào cũ dùng `durable_crawler.py`, giữ lệnh và checkpoint của lô đó.
+Dùng `./.venv/bin/python tests/run_multi_worker_pilot.py --maps-overlap` để kiểm tra hai lượt tải trang chồng thời gian với dữ liệu giả lập trên máy. Dùng `--direct-recovery` với cùng script để kiểm tra ghi trực tiếp, retry, worker bị dừng đột ngột và resume trên 12 quán giả lập. Để tiếp tục lô cào cũ, dùng `durable_crawler.py` với lệnh và checkpoint của lô đó.
 
 ---
 

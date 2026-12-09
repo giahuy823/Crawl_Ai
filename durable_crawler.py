@@ -25,7 +25,7 @@ from crawl_images import (
     _read_output_json, _write_output_json, create_browser_config, create_image_http_client, recover_image_index,
 )
 from crawler_retry import CrawlFailure, RetryPolicy, VendorAttempt, record_vendor_failure
-from multi_worker_control import TrafficPaused, current_traffic
+from multi_worker_control import TrafficPaused, current_traffic, sync_directory
 
 
 OUTAGE_DELAYS = (300, 900, 1800, 3600)
@@ -49,11 +49,14 @@ def work_identity(config, target):
         "general_resolution", "image_format", "compress_images", "menu_jpeg_quality",
         "general_jpeg_quality", "skip_empty_vendor",
     )}
-    return {
+    identity = {
         "input_sha256": digest, "target": target,
         "output": os.path.abspath(config["output_dir"]),
         "checkpoint": os.path.abspath(config["flag_file"]), "settings": settings,
     }
+    if "vendor_output_names" in config:
+        identity["vendor_output_names"] = config["vendor_output_names"]
+    return identity
 
 
 def remove_empty_vendor_output(root, directory, vendor):
@@ -226,6 +229,27 @@ class Ledger:
 
     def vendor_output(self, row):
         root = Path(self.config["output_dir"])
+        names = self.config.get("vendor_output_names")
+        if names is not None:
+            name = names[row["index"] - 1]
+            output = root / name
+            if not name or Path(name).name != name or name in (".", ".."):
+                raise ValueError(f"Thư mục đã phân công không hợp lệ: {name}")
+            for path in (root, output, output / "menu", output / "general"):
+                if path.is_symlink() or (path.exists() and not path.is_dir()):
+                    raise ValueError(f"Thư mục ảnh không hợp lệ: {path}")
+                if not path.is_dir():
+                    path.mkdir(exist_ok=True)
+                    # Persist the path before the image writer can commit any files under it.
+                    sync_directory(path.parent)
+                if path == root:
+                    continue
+                for item in path.iterdir():
+                    if item.is_symlink():
+                        raise ValueError(f"Đường dẫn ảnh là liên kết: {item}")
+                    if item.is_file() and item.match(".crawl-ai-*.tmp"):
+                        item.unlink()
+            return output
         if self.config.get("isolated_vendor_output"):
             root /= str(row["index"])
         return Path(batch.resolve_vendor_dir(str(root), row["vendor"]))

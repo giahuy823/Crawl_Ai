@@ -1,6 +1,8 @@
 """Opt-in end-to-end benchmark with real Chromium, fake pages and loopback images."""
 
+from collections import Counter
 from contextlib import contextmanager
+from hashlib import file_digest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import fcntl
@@ -28,6 +30,8 @@ def photo(name):
 
 class Fixture(BaseHTTPRequestHandler):
     request_count = {}
+    picture_requests = Counter()
+    fail_once = set()
     navigation_delay = 0
     navigation_windows = []
 
@@ -36,6 +40,14 @@ class Fixture(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.startswith("/picture/"):
+            name = self.path.rsplit("/", 1)[-1].partition("=")[0]
+            self.picture_requests[name] += 1
+            if name in self.fail_once and self.picture_requests[name] == 1:
+                self.send_response(503)
+                self.send_header("Retry-After", "1")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             time.sleep(0.22)
             with BytesIO() as stream:
                 Image.new("RGB", (128, 100), (10, 20, 30)).save(stream, format="JPEG")
@@ -100,7 +112,7 @@ def server():
             thread.join()
 
 
-def pilot_environment(directory, address):
+def pilot_environment(directory, address, recovery=False):
     # Redirect only the fixture image URLs. No requests to Maps/Google images are needed.
     (directory / "sitecustomize.py").write_text(f"""
 import httpx
@@ -113,7 +125,31 @@ async def local_get(self, url, *args, **kwargs):
     return await original_get(self, url, *args, **kwargs)
 httpx.AsyncClient.get = local_get
 """)
-    return {**os.environ, "PYTHONPATH": str(directory), "PYTHONDONTWRITEBYTECODE": "1"}
+    if recovery:
+        with (directory / "sitecustomize.py").open("a") as hook:
+            hook.write(f"""
+import os
+import signal
+import sys
+from pathlib import Path
+if Path(sys.argv[0]).name == 'multi_worker.py':
+    import durable_crawler
+    durable_crawler.OUTAGE_DELAYS = (1, 2, 4, 8)
+    durable_crawler.RESTART_DELAY = 1
+    if '--_worker' in sys.argv:
+        import crawl_images
+        save_image = crawl_images._save_image
+        marker = Path({str(directory / 'worker-crash.json')!r})
+        def crash_after_save(path, data):
+            save_image(path, data)
+            if Path(path).parent.parent.name.startswith('000002 - ') and not marker.exists():
+                import json
+                marker.write_text(json.dumps({{'pid': os.getpid(), 'path': path}}))
+                os.kill(os.getpid(), signal.SIGKILL)
+        crawl_images._save_image = crash_after_save
+""")
+    return {**os.environ, "PYTHONPATH": os.pathsep.join((str(directory), str(REPO))), "PYTHONDONTWRITEBYTECODE": "1",
+            "CRAWL4_AI_BASE_DIRECTORY": str(directory / "fixture-cache")}
 
 
 def run_batch(root, config, vendors, env, workers, crash=False, limit=6):
@@ -272,19 +308,115 @@ def check_supervisor_restart(root, config, vendors, env):
                 process.wait(timeout=30)
 
 
+def check_direct_recovery(root, config, vendors, env):
+    directory = root / "direct-recovery"
+    for number in (1, 2):
+        profile = directory / "profiles" / f"chrome_profile_worker_{number:02}"
+        profile.mkdir(parents=True)
+        (profile / ".activated").touch()
+
+    def read(path):
+        return json.loads(path.read_bytes())
+
+    def sha(path):
+        with path.open("rb") as file:
+            return file_digest(file, "sha256").hexdigest()
+
+    Fixture.fail_once.add("pilot-1-general-0")
+    command = [sys.executable, "multi_worker.py", "--run-dir", str(directory)]
+    workers = [directory / "workers" / f"worker_{number:02}" for number in (1, 2)]
+    merged = directory / "merged"
+    with (directory / "supervisor.log").open("w") as log:
+        first = subprocess.Popen([*command, "--workers", "2", "--input", str(vendors), "--config", str(config)],
+                                 cwd=REPO, env=env, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            until = time.monotonic() + 150
+            while time.monotonic() < until and first.poll() is None:
+                state = workers[0] / "state.json"
+                if state.exists() and (root / "worker-crash.json").exists():
+                    if all(row["status"] == "done" for row in read(state)["rows"][:2]):
+                        crash = read(root / "worker-crash.json")
+                        recovered = Path(crash["path"])
+                        recovered_identity = (recovered.stat().st_ino, recovered.stat().st_mtime_ns, sha(recovered))
+                        assert (workers[0] / "checkpoint.json").is_file()
+                        assert any(merged.glob("*/general/*.webp"))
+                        subprocess.run([*command, "--stop"], cwd=REPO, env=env, check=True)
+                        assert first.wait(timeout=45) == 130
+                        break
+                time.sleep(0.1)
+            else:
+                raise AssertionError("Pilot không dừng được sau khi khôi phục ảnh và thử lại")
+        finally:
+            if first.poll() is None:
+                first.terminate()
+                first.wait(timeout=45)
+
+        paused = read(directory / "manifest.json")
+        assert paused["status"] == "paused" and paused["merge"]["status"] == "pending"
+        assert paused["workers"][0]["exit_code"] == 130
+        before = dict(Fixture.picture_requests)
+        assignments_before = [sha(directory / worker["assignments"]) for worker in paused["workers"]]
+        incomplete = subprocess.run([*command, "--merge"], cwd=REPO, env=env, stdout=log, stderr=subprocess.STDOUT)
+        assert incomplete.returncode != 0 and not (directory / "merged-checksums.json").exists()
+        subprocess.run([*command, "--resume"], cwd=REPO, env=env, stdout=log, stderr=subprocess.STDOUT,
+                       check=True, timeout=150)
+        finished = read(directory / "manifest.json")
+        assert finished["status"] == "complete" and finished["merge"]["status"] == "verified"
+        assert finished["merge"]["folders"] == 12
+        summaries = [read(path) for path in merged.glob("*/vendor_info.json")]
+        assert len(summaries) == 12
+        assert {row["stt"]: (row["total_menu_images"], row["total_general_images"]) for row in summaries} == {
+            number: (2, number % 3 + 1) for number in range(1, 13)
+        }
+        assert assignments_before == [sha(directory / worker["assignments"]) for worker in finished["workers"]]
+        assert (recovered.stat().st_ino, recovered.stat().st_mtime_ns, sha(recovered)) == recovered_identity
+        assert Fixture.picture_requests["pilot-1-general-0"] == 2
+        assert all(Fixture.picture_requests[name] == count for name, count in before.items()
+                   if name.startswith(("pilot-1-", "pilot-2-")))
+        assert all(Fixture.picture_requests[name] == 1 for name in before if name.startswith("pilot-2-"))
+        assert sum(read(worker / "metrics.json")["http_503"] for worker in workers) == 1
+        assert all(not (worker / "output").exists() and (worker / "state.flags").is_dir()
+                   and (worker / "logs/terminal.log").is_file() for worker in workers)
+        assert not list(merged.rglob("*.pending"))
+        index = directory / "merged-checksums.json"
+        index_hash = sha(index)
+        files = read(index)
+        assert len(list(merged.rglob("*.webp"))) == 48
+        assert {p.relative_to(merged).as_posix() for p in merged.rglob("*") if p.is_file()} == set(files)
+        for relative, entry in files.items():
+            path = merged / relative
+            assert path.stat().st_size == entry["size"] and sha(path) == entry["sha256"]
+        subprocess.run([*command, "--merge"], cwd=REPO, env=env, stdout=log, stderr=subprocess.STDOUT,
+                       check=True, timeout=30)
+        assert sha(index) == index_hash == finished["merge"]["checksums_sha256"]
+        print(json.dumps({"vendors": 12, "workers": 2, "images": len(list(merged.rglob("*.webp"))),
+                          "verified_files": len(files), "http_503": 1, "worker_killed": crash["pid"],
+                          "explicit_resume": True, "worker_output_copies": 0}), flush=True)
+
+
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="crawl-ai-multi-pilot-") as tmp, server() as address:
         root = Path(tmp)
         vendors = root / "vendors.json"
+        recovery = "--direct-recovery" in sys.argv
         vendors.write_text(json.dumps([
-            {"stt": i, "title": f"Pilot {i}", "url": f"{address}/google.com/maps/place/{i}"} for i in range(1, 7)
+            {"stt": i, "title": f"Pilot {i}", "url": f"{address}/google.com/maps/place/{i}"}
+            for i in range(1, 13 if recovery else 7)
         ]))
         config = root / "config.json"
         settings = json.loads((REPO / "config/crawler_config.json").read_bytes())
         settings["durable_min_delay_between_images_sec"] = 0.5
         config.write_text(json.dumps(settings))
-        env = pilot_environment(root, address)
-        if "--maps-overlap" in sys.argv:
+        env = pilot_environment(root, address, recovery=recovery)
+        if recovery:
+            try:
+                check_direct_recovery(root, config, vendors, env)
+            except Exception:
+                for path in sorted((root / "direct-recovery").rglob("*.log")):
+                    if path.name in ("supervisor.log", "terminal.log"):
+                        print(path, path.read_text()[-3000:], file=sys.stderr)
+                raise
+        elif "--maps-overlap" in sys.argv:
             Fixture.navigation_delay = 10
             run_batch(root, config, vendors, env, 2, limit=2)
             windows = Fixture.navigation_windows

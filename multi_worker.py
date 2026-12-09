@@ -26,6 +26,7 @@ from multi_worker_control import atomic_json, current_traffic, exclusive_lock, p
 VERSION = 1
 REPO = Path(__file__).resolve().parent
 STATE_NAME = "state.json"
+DIRECT_STORAGE = "direct_merged"
 
 
 def digest(path):
@@ -124,9 +125,18 @@ def choose_ports(count):
         return [listener.getsockname()[1] for listener in sockets]
 
 
+def merged_vendor_name(source_index, vendor):
+    from json_crawler import sanitize_vendor_name
+
+    title = re.sub(r"[\x00-\x1f]", "", sanitize_vendor_name(vendor["title"]))
+    title = title.encode("utf-8")[:180].decode("utf-8", errors="ignore").rstrip(" .")
+    return f"{source_index:06d} - {title or 'Restaurant'}"
+
+
 def prepare(root, args):
     saved_worker_data = ("state.json", "state.flags", "checkpoint.json", "output")
-    if (root / "merged").exists() or any(
+    merged = root / "merged"
+    if merged.exists() or merged.is_symlink() or any(
         path.name in saved_worker_data for path in (root / "workers").glob("worker_*/*")
     ):
         raise ValueError("Đã có dữ liệu phiên cũ. Cần khôi phục manifest trước khi tạo phiên.")
@@ -144,6 +154,7 @@ def prepare(root, args):
     ports = choose_ports(args.workers)
     (root / "assignments").mkdir(exist_ok=True)
     manifests = []
+    direct = args.workers == 2
     for worker_id, (group, profile, port) in enumerate(zip(groups, profile_dirs, ports), 1):
         name = f"worker_{worker_id:02}"
         directory = worker_dir(root, worker_id)
@@ -153,12 +164,20 @@ def prepare(root, args):
         cfg_path = directory / "config.json"
         assignments = root / "assignments" / f"{name}.json"
         atomic_json(vendors_path, [vendor for _, vendor in group])
-        atomic_json(assignments, [
+        assigned = [
             {"local_index": index, "source_index": source_index, "vendor": vendor}
             for index, (source_index, vendor) in enumerate(group, 1)
-        ])
-        atomic_json(cfg_path, {**config, "input_json": str(vendors_path), "isolated_vendor_output": True,
-                              "output_dir": str(directory / "output"), "flag_file": str(directory / "checkpoint.json"),
+        ]
+        storage_config = {"output_dir": str(directory / "output")}
+        if direct:
+            for entry in assigned:
+                entry["output_name"] = merged_vendor_name(entry["source_index"], entry["vendor"])
+            storage_config = {
+                "output_dir": str(merged), "vendor_output_names": [entry["output_name"] for entry in assigned],
+            }
+        atomic_json(assignments, assigned)
+        atomic_json(cfg_path, {**config, **storage_config, "input_json": str(vendors_path), "isolated_vendor_output": True,
+                              "flag_file": str(directory / "checkpoint.json"),
                               "log_file": str(logs / "crawler.log"), "popup_log": False})
         manifests.append({
             "id": worker_id, "count": len(group), "assignments": str(assignments.relative_to(root)),
@@ -174,6 +193,8 @@ def prepare(root, args):
         "source_sha256": input_before, "total": len(vendors), "invalid": invalid, "duplicates": duplicates,
         "worker_count": len(manifests), "workers": manifests, "status": "ready", "merge": {"status": "pending"},
     }
+    if direct:
+        manifest["storage"] = DIRECT_STORAGE
     atomic_json(root / "manifest.json", manifest)
     return manifest
 
@@ -191,6 +212,17 @@ def verify_worker(root, worker, *, require_profile=True):
     if require_profile and (profile.is_symlink() or not (profile / ".activated").is_file()):
         raise ValueError(f"Profile của worker {worker['id']} chưa kích hoạt hoặc không còn đúng đường dẫn.")
     return directory, profile
+
+
+def direct_assignments(root, worker, config):
+    assignments = read_json(root / worker["assignments"])
+    names = [merged_vendor_name(entry["source_index"], entry["vendor"]) for entry in assignments]
+    merged = root / "merged"
+    if (merged.is_symlink() or config["output_dir"] != str(merged)
+            or len(names) != worker["count"] or names != config.get("vendor_output_names")
+            or names != [entry["output_name"] for entry in assignments]):
+        raise ValueError("Đường dẫn merged không khớp phân công đã chốt.")
+    return assignments
 
 
 def close_orphan_browser(profile, port):
@@ -230,6 +262,8 @@ def worker_main(root, worker_id, supervisor_pid, acknowledge_review):
     worker = manifest["workers"][worker_id - 1]
     directory, profile = verify_worker(root, worker)
     config = read_json(directory / "config.json")
+    if manifest.get("storage") == DIRECT_STORAGE:
+        direct_assignments(root, worker, config)
     port = worker["cdp_port"]
     port_locks = Path("/tmp") / f"crawl-ai-cdp-{os.getuid()}"
     port_locks.mkdir(mode=0o700, exist_ok=True)
@@ -308,6 +342,7 @@ def progress(root, manifest):
         workers.append(record)
     return {
         "batch_id": manifest["batch_id"],
+        "storage": manifest.get("storage", "worker_output"),
         "status": ("interrupted" if manifest["status"] == "running" and any(
             worker["status"] == "interrupted" for worker in workers
         ) and not any(worker["status"] == "running" for worker in workers) else manifest["status"]),
@@ -318,33 +353,43 @@ def progress(root, manifest):
     }
 
 
-def vendor_files(directory, vendor):
+def vendor_files(directory, vendor, *, validate_urls=False):
     from crawl_images import _indexed_image_exists
 
     summary = directory / "vendor_info.json"
+    contents = list(directory.rglob("*"))
+    if any(item.is_symlink() for item in contents):
+        raise ValueError(f"Không xác minh thư mục có đường dẫn liên kết: {directory}.")
     data = read_json(summary) if summary.is_file() else {}
-    if not data or str(data.get("stt")) != str(vendor["stt"]) or data.get("target_url") != vendor["url"]:
+    if not isinstance(data, dict) or str(data.get("stt")) != str(vendor["stt"]) or data.get("target_url") != vendor["url"]:
         raise ValueError(f"vendor_info.json không khớp STT {vendor['stt']}: {directory}")
     files = [summary.relative_to(directory)]
     for group in ("menu", "general"):
         group_dir = directory / group
         index = group_dir / f"{group}_images_info.json"
         entries = read_json(index) if index.is_file() else []
-        seen = set()
+        if not isinstance(entries, list):
+            raise ValueError(f"Chỉ mục ảnh không hợp lệ: {index}.")
+        seen, urls = set(), set()
         for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(entry.get("file_name"), str):
+                raise ValueError(f"Tên ảnh trong chỉ mục không hợp lệ: {index}.")
             name = entry["file_name"]
+            url = entry.get("url")
+            if validate_urls and (not isinstance(url, str) or not url or url in urls):
+                raise ValueError(f"URL ảnh hoặc chỉ mục không hợp lệ: {directory.name}/{group}/{name}.")
             if name in seen or not _indexed_image_exists(entry, str(group_dir)):
                 raise ValueError(f"Ảnh hoặc chỉ mục không hợp lệ: {directory.name}/{group}/{name}.")
             seen.add(name)
+            if validate_urls:
+                urls.add(url)
             files.append((group_dir / name).relative_to(directory))
         if index.is_file():
             files.append(index.relative_to(directory))
         if data.get(f"total_{group}_images", 0) != len(seen):
             raise ValueError(f"Số ảnh {group} không khớp vendor_info.json: {directory}.")
     indexed = set(files)
-    for item in directory.rglob("*"):
-        if item.is_symlink():
-            raise ValueError(f"Không hợp nhất đường dẫn liên kết: {item}.")
+    for item in contents:
         if item.is_file() and item.relative_to(directory) not in indexed and not (
             item.name.startswith(".crawl-ai-") and item.suffix == ".tmp"
         ):
@@ -352,14 +397,14 @@ def vendor_files(directory, vendor):
     return files
 
 
-def merge_output(root, manifest):
-    merged = root / "merged"
-    destinations, files_before = [], 0
-    names = set()
+def completed_assignments(root, manifest):
     for worker in manifest["workers"]:
         directory, _ = verify_worker(root, worker, require_profile=False)
         state = read_json(directory / STATE_NAME)
-        assignments = read_json(root / worker["assignments"])
+        if manifest.get("storage") == DIRECT_STORAGE:
+            assignments = direct_assignments(root, worker, read_json(directory / "config.json"))
+        else:
+            assignments = read_json(root / worker["assignments"])
         if len(state["rows"]) != len(assignments):
             raise ValueError(f"Checkpoint worker {worker['id']} không khớp phân công.")
         for row, assignment in zip(state["rows"], assignments):
@@ -368,29 +413,93 @@ def merge_output(root, manifest):
                 raise ValueError(f"Định danh checkpoint worker {worker['id']} không khớp phân công.")
             if row["status"] not in ("done", "empty"):
                 raise ValueError(f"STT {vendor['stt']} chưa chốt, không hợp nhất.")
-            base = directory / "output" / str(row["index"])
-            folders = list(base.iterdir()) if base.exists() else []
-            if not folders and row["status"] == "empty":
+            yield directory, row, assignment
+
+
+def verify_direct_output(root, manifest):
+    merged = root / "merged"
+    assigned_names = set()
+    files = {}
+    folders = 0
+    for _, row, assignment in completed_assignments(root, manifest):
+        name = assignment["output_name"]
+        if name in assigned_names:
+            raise ValueError(f"Trùng thư mục đã phân công trong merged: {name}.")
+        assigned_names.add(name)
+        output = merged / name
+        if output.is_symlink() or (output.exists() and not output.is_dir()):
+            raise ValueError(f"Thư mục ảnh không hợp lệ: {output}.")
+        if row["status"] == "empty":
+            if not output.exists() or all(
+                child.name in ("menu", "general") and child.is_dir()
+                and not child.is_symlink() and not any(child.iterdir()) for child in output.iterdir()
+            ):
                 continue
-            if len(folders) != 1 or not folders[0].is_dir() or folders[0].is_symlink():
-                raise ValueError(f"Thư mục ảnh không đúng cấu trúc: {base}.")
-            source = folders[0]
-            paths = vendor_files(source, vendor)
-            if row["status"] == "empty":
-                if any(path.suffix != ".json" for path in paths):
-                    raise ValueError(f"Vendor {vendor['stt']} đã chốt 0 ảnh nhưng có ảnh.")
-                continue
-            name = source.name
-            if name.casefold() in names:
-                suffix = re.sub(r"[^\w.-]+", "_", str(vendor["stt"]))
-                name = f"{source.name}_{suffix}"
-                counter = assignment["source_index"]
-                while name.casefold() in names:
-                    name = f"{source.name}_{suffix}_{counter}"
-                    counter += 1
-            names.add(name.casefold())
-            destinations.append((source, name, paths))
-            files_before += len(paths)
+        paths = vendor_files(output, row["vendor"], validate_urls=True)
+        if row["status"] == "empty" and any(path.suffix != ".json" for path in paths):
+            raise ValueError(f"Vendor {row['vendor']['stt']} đã chốt 0 ảnh nhưng có ảnh.")
+        folders += int(row["status"] == "done")
+        for path in paths:
+            file = output / path
+            files[file.relative_to(merged).as_posix()] = {"size": file.stat().st_size, "sha256": digest(file)}
+    if len(assigned_names) != manifest["total"]:
+        raise ValueError("Số thư mục đã phân công không khớp manifest.")
+    merged.mkdir(exist_ok=True)
+    if any(path.name not in assigned_names or path.is_symlink() for path in merged.iterdir()):
+        raise ValueError("Có thư mục hoặc tệp chưa được phân công trong merged.")
+
+    index = root / "merged-checksums.json"
+    previous = manifest["merge"].get("checksums_sha256")
+    if previous:
+        if index.is_symlink() or digest(index) != previous or read_json(index) != files:
+            raise ValueError("Nội dung merged khác kết quả đã xác minh.")
+    else:
+        atomic_json(index, files)
+    manifest["merge"] = {"status": "verified", "folders": folders, "files_before": len(files),
+                         "files_after": len(files), "path": str(merged), "checksums_sha256": digest(index)}
+    manifest["status"] = "complete"
+    atomic_json(root / "manifest.json", manifest)
+
+
+def merge_output(root, manifest):
+    if manifest.get("storage") == DIRECT_STORAGE:
+        try:
+            verify_direct_output(root, manifest)
+        except (OSError, ValueError, TypeError, KeyError):
+            if manifest["status"] == "complete":
+                manifest["status"] = "verification_failed"
+                manifest["merge"]["status"] = "failed"
+                atomic_json(root / "manifest.json", manifest)
+            raise
+        return
+    merged = root / "merged"
+    destinations, files_before = [], 0
+    names = set()
+    for directory, row, assignment in completed_assignments(root, manifest):
+        vendor = row["vendor"]
+        base = directory / "output" / str(row["index"])
+        folders = list(base.iterdir()) if base.exists() else []
+        if not folders and row["status"] == "empty":
+            continue
+        if len(folders) != 1 or not folders[0].is_dir() or folders[0].is_symlink():
+            raise ValueError(f"Thư mục ảnh không đúng cấu trúc: {base}.")
+        source = folders[0]
+        paths = vendor_files(source, vendor)
+        if row["status"] == "empty":
+            if any(path.suffix != ".json" for path in paths):
+                raise ValueError(f"Vendor {vendor['stt']} đã chốt 0 ảnh nhưng có ảnh.")
+            continue
+        name = source.name
+        if name.casefold() in names:
+            suffix = re.sub(r"[^\w.-]+", "_", str(vendor["stt"]))
+            name = f"{source.name}_{suffix}"
+            counter = assignment["source_index"]
+            while name.casefold() in names:
+                name = f"{source.name}_{suffix}_{counter}"
+                counter += 1
+        names.add(name.casefold())
+        destinations.append((source, name, paths))
+        files_before += len(paths)
     expected = {Path(name) / path: source / path for source, name, paths in destinations for path in paths}
     for source, name, _ in destinations:
         # Keep empty menu/general directories when the original output has them.
