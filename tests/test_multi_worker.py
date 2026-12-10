@@ -505,7 +505,7 @@ finally:
         self.assertEqual([a["source_index"] for a in w2_assign], [13, 14])
         self.assertEqual([a["local_index"] for a in w2_assign], [1, 2])
         self.assertEqual(w2_assign[0]["vendor"]["stt"], "12.1")
-        self.assertEqual(w2_assign[0]["output_name"], "000013 - Quán 12.1")
+        self.assertEqual(w2_assign[0]["output_name"], "12.1 - Quán 12.1")
 
         # Worker 1 completes its 2 vendors (source_index 11, 12) normally
         for entry in w1_assign:
@@ -638,3 +638,112 @@ finally:
             _format_worker_terminal_line(1, "[16:30:29] [DURABLE] Chờ 5.4s trước vendor 7."),
             "[W1 16:30:29] ⏳ Chờ 5.4s (vendor 7)",
         )
+
+    def test_from_index_100_limit_10_invalid_102_empty_folder_and_duplicate_stt(self):
+        import contextlib
+        import io
+        import durable_crawler as durable
+        from multi_worker import progress
+        from PIL import Image
+
+        records = []
+        for idx in range(1, 115):
+            if idx == 102:
+                records.append({"stt": "102", "title": "Quán 102 Thiếu URL", "url": ""})
+            elif idx == 103:
+                records.append({"stt": "121.1", "title": "Nhà hàng B", "url": "https://maps.google.com/?cid=10300"})
+            else:
+                records.append({"stt": str(idx), "title": f"Quán {idx}", "url": f"https://maps.google.com/?cid={10000 + idx}"})
+        self.source.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
+
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            manifest = prepare(self.root, SimpleNamespace(
+                config=self.config, input=self.source, workers=2, limit=10, from_index=100, profiles_dir=None
+            ))
+        self.assertIn("[SKIP_INVALID] Bản ghi #102 (stt=102)", stderr_buf.getvalue())
+        self.assertEqual(manifest["from_index"], 100)
+        self.assertEqual(manifest["total"], 9)
+        self.assertEqual(manifest["invalid"], 1)
+
+        all_assign = []
+        for w in manifest["workers"]:
+            all_assign.extend(json.loads((self.root / w["assignments"]).read_text(encoding="utf-8")))
+        self.assertEqual([a["vendor"]["stt"] for a in all_assign], ["100", "101", "121.1", "104", "105", "106", "107", "108", "109"])
+        self.assertEqual(all_assign[0]["output_name"], "100 - Quán 100")
+        self.assertEqual(all_assign[1]["output_name"], "101 - Quán 101")
+        self.assertEqual(all_assign[2]["output_name"], "121.1 - Nhà hàng B")
+
+        # Run both workers: stt=100 is empty (0 images, no folder created), rest have 1 image
+        @asynccontextmanager
+        async def fake_service(*_a, **_kw):
+            yield object()
+
+        async def mock_process(_crawler, _client, vendor, flag, flag_file, _prefix, vendor_dir, _cfg, _logger, *, attempt_state=None):
+            if vendor["stt"] == "100":
+                return (True, 0, 0, True, None, None, 0, 0)
+            out_dir = Path(vendor_dir)
+            image = out_dir / "general" / "general_01.webp"
+            image.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (16, 16)).save(image)
+            atomic_json(image.parent / "general_images_info.json", [
+                {"url": f"https://example.test/{vendor['stt']}", "file_name": image.name}
+            ])
+            atomic_json(out_dir / "vendor_info.json", {
+                "stt": vendor["stt"], "target_url": vendor["url"], "total_general_images": 1
+            })
+            flag["current_menu_done"] = True
+            flag["current_general_done"] = True
+            durable.batch.save_flag(flag_file, flag)
+            return (True, 0, 1, False, None, None, 0, 0)
+
+        for w in manifest["workers"]:
+            w_dir = worker_dir(self.root, w["id"])
+            cfg = json.loads((w_dir / "config.json").read_text(encoding="utf-8"))
+            logger = durable.batch.CrawlLogger(cfg["log_file"], overwrite=False)
+            ledger = durable.Ledger(w_dir / "state.json", cfg, w["count"], [], logger)
+            args = SimpleNamespace(profile_dir=w["profile"], from_index=1, through=w["count"],
+                                   single_pass=False, resume_after_review=False)
+            with (patch.object(durable, "AsyncWebCrawler", fake_service),
+                  patch.object(durable, "create_image_http_client", fake_service),
+                  patch.object(durable.batch, "_process_vendor_with_retry", mock_process)):
+                self.assertEqual(asyncio.run(durable.run(ledger, cfg, logger, args)), 0)
+
+        self.assertFalse((self.root / "merged" / "100 - Quán 100").exists())
+        self.assertTrue((self.root / "merged" / "101 - Quán 101").is_dir())
+        self.assertTrue((self.root / "merged" / "121.1 - Nhà hàng B").is_dir())
+        status = progress(self.root, manifest)
+        self.assertEqual(status["totals"]["done"], 8)
+        self.assertEqual(status["totals"]["empty"], 1)
+        self.assertEqual(status["totals"]["finished"], 9)
+
+        merge_output(self.root, manifest)
+        self.assertEqual(manifest["status"], "complete")
+        self.assertEqual(manifest["merge"]["status"], "verified")
+        self.assertEqual(manifest["merge"]["folders"], 8)
+
+        # If --from-index lands directly on invalid record 102, skip 102 and start at 121.1
+        root_skip = Path(self.enterContext(TemporaryDirectory()))
+        (root_skip / "profiles" / "chrome_profile_worker_01").mkdir(parents=True)
+        (root_skip / "profiles" / "chrome_profile_worker_01" / ".activated").touch()
+        err2 = io.StringIO()
+        with contextlib.redirect_stderr(err2):
+            m2 = prepare(root_skip, SimpleNamespace(
+                config=self.config, input=self.source, workers=1, limit=3, from_index=102, profiles_dir=None
+            ))
+        self.assertIn("[SKIP_INVALID] Bản ghi #102", err2.getvalue())
+        self.assertEqual(m2["total"], 2)
+        w2_first = json.loads((root_skip / m2["workers"][0]["assignments"]).read_text(encoding="utf-8"))
+        self.assertEqual([a["vendor"]["stt"] for a in w2_first], ["121.1", "104"])
+
+        # Duplicate STT in same batch must raise ValueError instead of overwriting folders
+        dup_src = self.root / "dup_stt.json"
+        dup_src.write_text(json.dumps([
+            {"stt": "121", "title": "Nhà hàng A", "url": "https://maps.google.com/?cid=1"},
+            {"stt": "121", "title": "Nhà hàng A", "url": "https://maps.google.com/?cid=2"},
+        ], ensure_ascii=False), encoding="utf-8")
+        root_dup = Path(self.enterContext(TemporaryDirectory()))
+        with self.assertRaisesRegex(ValueError, "STT trùng"):
+            prepare(root_dup, SimpleNamespace(
+                config=self.config, input=dup_src, workers=1, limit=None, from_index=1, profiles_dir=None
+            ))

@@ -45,15 +45,24 @@ def create_image_http_client(download_concurrency: int) -> httpx.AsyncClient:
 # 2. CÁC HÀM TIỆN ÍCH LỌC, TẢI ẢNH VÀ PHÁT HIỆN CHẶN
 # ==============================================================================
 def is_valid_image(url: str) -> bool:
-    u = url.lower()
-    junk = [
-        "logo", "icon", "avatar", "banner", "ad-", "pixel",
+    u = (url or "").lower()
+    path_junk = [
         "/a/", "/a-/", "/ogw/", "default-user",
-        "/maps/vt", "vt/pb=", "gstatic.com"
+        "/maps/vt", "vt/pb=", "gstatic.com",
     ]
-    if any(k in u for k in junk) or u.endswith(".svg"):
+    if not u or u.endswith(".svg") or any(k in u for k in path_junk):
         return False
-    return True
+    # Ảnh thật trên CDN Google Maps có mã base64 ngẫu nhiên (vd: chứa 'ad-'), tránh lọc nhầm.
+    photo_cdn = (
+        "googleusercontent.com/grass-cs/",
+        "googleusercontent.com/gps-cs-s/",
+        "googleusercontent.com/gpms-cs-s/",
+        "googleusercontent.com/p/",
+    )
+    if any(prefix in u for prefix in photo_cdn):
+        return True
+    token_junk = ["logo", "icon", "avatar", "banner", "ad-", "pixel"]
+    return not any(k in u for k in token_junk)
 
 
 def sanitize_vendor_name(vendor_name: str) -> str:
@@ -534,12 +543,20 @@ def build_js_code(
     const isValidImageUrl = (url) => {{
         if (!url) return false;
         const u = url.toLowerCase();
-        const junk = [
-            'logo', 'icon', 'avatar', 'banner', 'ad-', 'pixel',
+        const pathJunk = [
             '/a/', '/a-/', '/ogw/', 'default-user',
             '/maps/vt', 'vt/pb=', 'gstatic.com'
         ];
-        return !u.endsWith('.svg') && !junk.some(k => u.includes(k));
+        if (u.endsWith('.svg') || pathJunk.some(k => u.includes(k))) return false;
+        const photoCdn = [
+            'googleusercontent.com/grass-cs/',
+            'googleusercontent.com/gps-cs-s/',
+            'googleusercontent.com/gpms-cs-s/',
+            'googleusercontent.com/p/'
+        ];
+        if (photoCdn.some(prefix => u.includes(prefix))) return true;
+        const tokenJunk = ['logo', 'icon', 'avatar', 'banner', 'ad-', 'pixel'];
+        return !tokenJunk.some(k => u.includes(k));
     }};
     const extractImageBase = (url) => {{
         const clean = (url || '').split('&quot;')[0].split('"')[0].split("'")[0];

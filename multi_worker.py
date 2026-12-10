@@ -115,21 +115,61 @@ def source_config(args):
         raise ValueError(f"Không tìm thấy tệp danh sách nguồn: {args.input}")
     if not config["resume"] or config["test_mode"] or not (config["enable_menu"] or config["enable_general"]):
         raise ValueError("Cần bật resume, tắt test_mode và bật ít nhất một nhóm ảnh.")
-    vendors, invalid = batch.load_and_validate_vendors(
-        str(args.input), SimpleNamespace(log=lambda message: print(message, file=sys.stderr))
-    )
+    with open(args.input, "r", encoding="utf-8") as handle:
+        raw_data = json.load(handle)
+    if not isinstance(raw_data, list):
+        raise ValueError(f"Dữ liệu JSON đầu vào phải là một danh sách (list): {args.input}")
     from_index = getattr(args, "from_index", None) or 1
     if from_index < 1:
         raise ValueError("--from-index phải >= 1.")
-    if from_index > len(vendors):
-        raise ValueError(f"--from-index ({from_index}) vượt quá số vendor hợp lệ ({len(vendors)}).")
+    if from_index > len(raw_data):
+        raise ValueError(f"--from-index ({from_index}) vượt quá số bản ghi trong JSON ({len(raw_data)}).")
     start = from_index - 1
     end = start + args.limit if args.limit is not None else None
-    vendors = vendors[start:end]
-    for vendor in vendors:
-        name = batch.sanitize_vendor_name(vendor["title"])
+    selected_raw = raw_data[start:end]
+
+    vendors, invalid = [], 0
+    seen_stts, seen_names = {}, {}
+    for json_idx, item in enumerate(selected_raw, from_index):
+        if not isinstance(item, dict):
+            invalid += 1
+            print(f"[SKIP_INVALID] Bản ghi #{json_idx} (stt='') không phải object JSON hợp lệ.", file=sys.stderr)
+            continue
+        raw_stt = item.get("stt")
+        stt = str(raw_stt).strip() if raw_stt is not None else ""
+        title = str(item.get("title") or "").strip()
+        url = str(item.get("url") or "").strip()
+        missing = [k for k, v in (("stt", stt), ("title", title), ("url", url)) if not v]
+        if missing:
+            invalid += 1
+            print(
+                f"[SKIP_INVALID] Bản ghi #{json_idx} (stt={stt}) thiếu {', '.join(repr(m) for m in missing)}.",
+                file=sys.stderr,
+            )
+            continue
+        if not url.lower().startswith(("http://", "https://")):
+            invalid += 1
+            print(f"[SKIP_INVALID] Bản ghi #{json_idx} (stt={stt}) có 'url' không hợp lệ.", file=sys.stderr)
+            continue
+        name = batch.sanitize_vendor_name(title)
         if name in (".", "..") or "\0" in name:
-            raise ValueError(f"Tên thư mục không hợp lệ tại STT {vendor['stt']}.")
+            raise ValueError(f"Tên thư mục không hợp lệ tại STT {stt}.")
+        vendor = {
+            "stt": stt,
+            "title": title,
+            "url": url,
+            "phone": str(item.get("phone") or "").strip(),
+            "address": str(item.get("address") or "").strip(),
+            "cuisineType": str(item.get("cuisineType") or "").strip(),
+        }
+        if stt in seen_stts:
+            raise ValueError(f"Phát hiện STT trùng '{stt}' tại vị trí JSON #{json_idx} (trùng với #{seen_stts[stt]}).")
+        out_name = merged_vendor_name(vendor)
+        if out_name.casefold() in seen_names:
+            raise ValueError(f"Trùng tên thư mục '{out_name}' tại STT {stt} (vị trí JSON #{json_idx}).")
+        seen_stts[stt] = json_idx
+        seen_names[out_name.casefold()] = json_idx
+        vendors.append(vendor)
     return config, vendors, invalid
 
 
@@ -141,12 +181,16 @@ def choose_ports(count):
         return [listener.getsockname()[1] for listener in sockets]
 
 
-def merged_vendor_name(source_index, vendor):
+def merged_vendor_name(vendor):
     from json_crawler import sanitize_vendor_name
 
+    raw_stt = str(vendor.get("stt") or "").strip()
+    stt = re.sub(r"[\x00-\x1f]", "", sanitize_vendor_name(raw_stt)).rstrip(" .")
+    if not stt:
+        raise ValueError("Thiếu STT hợp lệ để đặt tên thư mục.")
     title = re.sub(r"[\x00-\x1f]", "", sanitize_vendor_name(vendor["title"]))
     title = title.encode("utf-8")[:180].decode("utf-8", errors="ignore").rstrip(" .")
-    return f"{source_index:06d} - {title or 'Restaurant'}"
+    return f"{stt} - {title or 'Restaurant'}"
 
 
 def prepare(root, args):
@@ -199,7 +243,7 @@ def prepare(root, args):
         storage_config = {"output_dir": str(directory / "output")}
         if direct:
             for entry in assigned:
-                entry["output_name"] = merged_vendor_name(entry["source_index"], entry["vendor"])
+                entry["output_name"] = merged_vendor_name(entry["vendor"])
             storage_config = {
                 "output_dir": str(merged), "vendor_output_names": [entry["output_name"] for entry in assigned],
             }
@@ -244,11 +288,11 @@ def verify_worker(root, worker, *, require_profile=True):
 
 def direct_assignments(root, worker, config):
     assignments = read_json(root / worker["assignments"])
-    names = [merged_vendor_name(entry["source_index"], entry["vendor"]) for entry in assignments]
+    names = [entry["output_name"] for entry in assignments]
     merged = root / "merged"
     if (merged.is_symlink() or config["output_dir"] != str(merged)
             or len(names) != worker["count"] or names != config.get("vendor_output_names")
-            or names != [entry["output_name"] for entry in assignments]):
+            or len({n.casefold() for n in names}) != len(names)):
         raise ValueError("Đường dẫn merged không khớp phân công đã chốt.")
     return assignments
 
@@ -917,8 +961,8 @@ def main():
     parser.add_argument("--input", type=lambda value: Path(value).resolve())
     parser.add_argument("--config", type=lambda value: Path(value).resolve(), default=REPO / "config/crawler_config.json")
     parser.add_argument("--profiles-dir", type=Path)
-    parser.add_argument("--limit", type=int, help="Giới hạn số vendor hợp lệ trước khi loại trùng.")
-    parser.add_argument("--from-index", type=int, default=None, help="Vị trí bắt đầu theo thứ tự vendor hợp lệ trong JSON (từ 1, chỉ dùng với --workers).")
+    parser.add_argument("--limit", type=int, help="Giới hạn số bản ghi từ vị trí bắt đầu (tính cả bản ghi invalid).")
+    parser.add_argument("--from-index", type=int, default=None, help="Vị trí bắt đầu theo thứ tự trong JSON nguồn (từ 1, chỉ dùng với --workers).")
     parser.add_argument("--worker-id", type=int, choices=(1, 2, 3))
     parser.add_argument("--acknowledge-review", action="store_true")
     args = parser.parse_args()
