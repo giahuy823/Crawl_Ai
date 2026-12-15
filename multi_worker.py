@@ -795,9 +795,16 @@ def supervise(root, manifest, selected, lock, acknowledge_review):
     _print_overall_progress()
     try:
         while active or waiting:
-            new_review = read_json(root / "traffic.json")["review"]
+            try:
+                new_review = read_json(root / "traffic.json")["review"]
+            except (OSError, ValueError, KeyError):
+                new_review = None
             review_worker = new_review["worker"] if new_review else None
-            stopping = stopping or stop_path.exists()
+            try:
+                stop_requested = stop_path.exists()
+            except OSError:
+                stop_requested = False
+            stopping = stopping or stop_requested
             if stopping or new_review:
                 waiting.clear()
                 for number, child in active.items():
