@@ -1,6 +1,7 @@
-crawl4ai>=0.9.6
-playwright>=1.65.0
-httpx>=0.29.0
-pillow>=13.0.0
-python-dotenv>=1.2.0
-psutil>=5.9.0
+crawl4ai
+playwright
+httpx
+pillow
+python-dotenv
+psutil
+

@@ -8,6 +8,7 @@
 /data/multi_worker/
 /data/logs/
 /data/progress/
+/data/input/
 
 # Generated audits, reports and exports
 /audit/
