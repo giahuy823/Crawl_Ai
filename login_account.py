@@ -1,14 +1,43 @@
 import argparse
 import asyncio
-from contextlib import nullcontext
+import json
 import os
-import sys
+from pathlib import Path
+import time
+from urllib.parse import urlsplit
 from playwright.async_api import async_playwright
 from multi_worker_control import profile_lock
 
 PROFILE_DIR = os.path.abspath("./chrome_profile")
 
-async def main(profile_dir=PROFILE_DIR):
+
+def review_url(root, worker_id, profile):
+    manifest = json.loads((root / "manifest.json").read_bytes())
+    worker = next((w for w in manifest["workers"] if w["id"] == worker_id), None)
+    if not worker or Path(worker["profile"]).resolve() != Path(profile).resolve():
+        raise ValueError("Profile không khớp với worker của lô.")
+    directory = root / "workers" / f"worker_{worker_id:02}"
+    state = json.loads((directory / "state.json").read_bytes())
+    review_path = directory / "review.json"
+    review = json.loads(review_path.read_bytes()) if review_path.exists() else {}
+    index = state.get("review") or (review.get("vendor") or {}).get("index")
+    if not index or not 1 <= index <= len(state["rows"]):
+        raise ValueError("Worker chưa có vendor chờ xác minh.")
+    traffic = json.loads((root / "traffic.json").read_bytes())
+    deadline = max(traffic["until"], review.get("until", 0), state.get("blocked_until", 0))
+    if deadline > time.time():
+        raise ValueError(f"Hãy đợi thêm {int(deadline - time.time()) + 1} giây trước khi mở Maps.")
+    url = state["rows"][index - 1]["vendor"]["url"]
+    target = urlsplit(url)
+    if target.scheme != "https" or target.hostname not in {
+        "google.com", "www.google.com", "maps.google.com", "maps.app.goo.gl",
+        "google.com.vn", "www.google.com.vn", "maps.google.com.vn", "goo.gl",
+    }:
+        raise ValueError("Cần URL Google Maps HTTPS hợp lệ để mở xác minh.")
+    return url
+
+
+async def main(profile_dir=PROFILE_DIR, *, notebook=False, review=None):
     os.makedirs(profile_dir, exist_ok=True)
     print("=" * 65)
     print("KÍCH HOẠT TÀI KHOẢN CÀO DỮ LIỆU")
@@ -26,38 +55,40 @@ async def main(profile_dir=PROFILE_DIR):
             ignore_default_args=["--enable-automation"]
         )
 
-        page = context.pages[0] if context.pages else await context.new_page()
-        
-        print("\nĐang mở trang đăng nhập Google...")
-        await page.goto("https://accounts.google.com/")
+        try:
+            page = context.pages[0] if context.pages else await context.new_page()
+            await page.goto(review or "https://accounts.google.com/", wait_until="domcontentloaded")
+            if review:
+                print("Hoàn tất xác minh thủ công trên Google Maps.")
+            else:
+                print("Đăng nhập Google và hoàn tất xác minh. Đợi đến khi thấy avatar tài khoản.")
+            if notebook:
+                print("CRAWL_AI_WAIT_FOR_CONFIRMATION", flush=True)
+            try:
+                input("" if notebook else "Nhấn ENTER sau khi hoàn tất...")
+            except EOFError:
+                raise SystemExit("Đã hủy thao tác.")
+        finally:
+            await context.close()
 
-        print("\n" + "-" * 60)
-        print("BUOC 1: Trên cửa sổ trình duyệt, hãy đăng nhập tài khoản Google.")
-        print("BUOC 2: Hoàn tất xác minh 2 bước (nếu có).")
-        print("BUOC 3: Khi thấy avatar tài khoản hiện ở góc trên,")
-        print("        hãy quay lại terminal này và nhấn phím ENTER.")
-        print("-" * 60 + "\n")
+        if not review:
+            Path(profile_dir, ".activated").write_text("activated", encoding="utf-8")
+            print("KÍCH HOẠT THÀNH CÔNG.")
 
-        input("Nhấn phím [ENTER] sau khi đã đăng nhập thành công...")
-
-        with open(os.path.join(profile_dir, ".activated"), "w", encoding="utf-8") as f:
-            f.write("activated")
-
-        print("\nKÍCH HOẠT THÀNH CÔNG.")
-        print("Bây giờ bạn có thể chạy: python crawl_images.py")
-        
-        await context.close()
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Kích hoạt một Chrome profile.")
     parser.add_argument("--profile-dir", default=None, help="Đường dẫn thư mục profile Chrome.")
     parser.add_argument("--worker", type=int, choices=(1, 2, 3), help="Tự chọn profile cho worker 1, 2 hoặc 3 theo config.")
     parser.add_argument("--config", default=os.path.join(os.path.dirname(__file__), "config", "crawler_config.json"))
+    parser.add_argument("--review-dir", type=Path, help="Mở vendor chờ xác minh của --worker trong lô này.")
+    parser.add_argument("--notebook", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.review_dir and not args.worker:
+        parser.error("--review-dir cần --worker.")
     if args.profile_dir:
         target_dir = args.profile_dir
     elif args.worker:
-        import json
         profiles_base = os.path.join("data", "multi_worker", "local-profiles")
         if os.path.isfile(args.config):
             try:
@@ -75,6 +106,9 @@ if __name__ == "__main__":
     os.makedirs(profile, exist_ok=True)
     try:
         with profile_lock(profile):
-            asyncio.run(main(profile))
+            url = review_url(args.review_dir, args.worker, profile) if args.review_dir else None
+            asyncio.run(main(profile, notebook=args.notebook, review=url))
+    except (ValueError, FileNotFoundError) as exc:
+        parser.error(str(exc))
     except BlockingIOError:
         parser.error(f"Profile đang được một tiến trình khác sử dụng: {profile}")

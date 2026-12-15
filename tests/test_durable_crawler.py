@@ -190,6 +190,23 @@ class DurableCrawlerTests(IsolatedAsyncioTestCase):
         self.assertTrue(row["retry_limit_reached"])
         self.assertFalse(directory.exists())
 
+    async def test_acknowledging_captcha_on_last_try_retries_same_vendor(self):
+        self.args.through = 1
+        self.args.single_pass = False
+        self.args.resume_after_review = True
+        ledger = self.ledger()
+        row = ledger.data["rows"][0]
+        row["tries"] = self.durable.MAX_VENDOR_TRIES
+        ledger.failed(row, self.durable.CrawlFailure("CAPTCHA", "blocked", stop_batch=True),
+                      self.policy, exhausted=True)
+        self.config["empty_vendor_delay_sec"] = 0
+        process = AsyncMock(return_value=(True, 0, 0, True, None, None, 0, 0))
+        self.assertEqual(await self.fake_run(self.ledger(), process), 0)
+        process.assert_awaited_once()
+        row = self.ledger().data["rows"][0]
+        self.assertEqual(row["tries"], self.durable.MAX_VENDOR_TRIES)
+        self.assertFalse(row.get("retry_limit_reached"))
+
     async def test_tenth_attempt_preserves_partial_image_and_retry_after(self):
         self.args.through = 1
         ledger = self.ledger()

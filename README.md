@@ -4,6 +4,15 @@ Crawl AI tải ảnh thực đơn (**Menu**) và ảnh chung (**General**) từ 
 
 ---
 
+## Google Colab
+
+[Mở Crawl_Ai_Colab.ipynb trên Colab](https://colab.research.google.com/github/giahuy823/Crawl_Ai/blob/Codex_Cloud_Huy/Crawl_Ai_Colab.ipynb) hoặc tải [notebook](Crawl_Ai_Colab.ipynb) lên Colab. Với repo riêng tư, cấp quyền đọc GitHub và dùng Colab Secrets theo hướng dẫn trong notebook.
+
+- **Hosted** chạy Chromium ở chế độ khách bằng `--guest`. Ảnh và checkpoint được ghi trực tiếp vào `MyDrive/Crawl_Ai/multi_worker/<tên lô>/`. Cache, khóa tiến trình và profile khách nằm trên máy ảo. Chỉ mở một runtime cho mỗi lô. Nếu mất máy ảo, mở lại notebook, kết nối cùng Drive, nhập tên lô cũ rồi bấm **Tiếp tục**. Drive có thể mất thời gian đồng bộ các tệp cuối.
+- **Local Runtime** phù hợp khi cần đăng nhập hoặc xử lý CAPTCHA. Kết nối [Jupyter local](https://research.google.com/colaboratory/local-runtimes.html) từ thư mục repo trên máy có giao diện, chọn Local và đăng nhập từng worker ở ô 4. Dữ liệu được lưu tại `data/multi_worker/`. Nếu có CAPTCHA, chọn **Xác minh** ở ô 4, hoàn tất trong Chromium rồi bấm **Tiếp tục sau xác minh** cho đúng worker ở ô 5. Hosted dừng worker khi cần xác minh. Hai chế độ lưu đường dẫn tuyệt đối riêng, hãy tiếp tục lô trên cùng chế độ đã chọn.
+- **Mặc định** là `lo-test`, 1 worker, 10 bản ghi đầu, khoảng cách tối thiểu ngẫu nhiên 3–4 giây giữa các lần mở Maps và giữa các lần tải ảnh. Có thể đặt khoảng này qua CLI bằng `--request-interval 3 4`. Thời gian thực tế có thể dài hơn do tải trang, retry và cooldown.
+- **Lô 3** cần danh sách đủ 4.000 bản ghi. Trên Hosted, đặt tệp tại `MyDrive/Crawl_Ai/input/vendors.json`, chọn tên lô mới, `from_index = 2001`, `limit = 2000`. Tệp mẫu trong repo có 1.000 bản ghi. Bấm **Bắt đầu** để tạo lô, **Xem tiến độ** để cập nhật và **Dừng** trước khi ngắt runtime.
+
 ## CẤU TRÚC THƯ MỤC DỰ ÁN
 
 ```text
@@ -133,13 +142,14 @@ Mở `crawl_images.py`, cập nhật `TARGET_URL` thành URL Google Maps của q
 | `max_vendors_per_run` | Giới hạn phạm vi từ đầu danh sách hợp lệ (`0` = toàn bộ) | `0` |
 | `test_mode` | Bật/tắt chế độ chạy thử | `false` |
 | `test_mode_limit` | Số vendor đầu tiên khi bật `test_mode` | `1` |
-| `delay_between_vendors_sec` | Thời gian nghỉ cơ bản giữa các vendor có tải ảnh (giây) | `3.5` |
+| `delay_between_vendors_sec` | Thời gian nghỉ cơ bản giữa các vendor có tải ảnh (giây) | `3.0` |
 | `delay_jitter_sec` | Khoảng ngẫu nhiên cộng thêm vào thời gian nghỉ (giây) | `1.5` |
-| `empty_vendor_delay_sec` | Thời gian chờ an toàn khi vendor không có ảnh để tránh quét trang dồn dập (giây) | `2.0` |
+| `empty_vendor_delay_sec` | Thời gian chờ sau vendor không có ảnh (giây) | `2.5` |
 | `batch_pause_every` | Số vendor xử lý trong phiên trước mỗi lần đóng Chrome nghỉ giải lao (`0` = tắt) | `100` |
-| `batch_pause_sec` | Thời gian nghỉ giải lao sau mỗi cụm vendor (giây) | `120.0` |
+| `batch_pause_sec` | Thời gian nghỉ giải lao sau mỗi cụm vendor (giây) | `120.5` |
 | `batch_pause_jitter_sec` | Khoảng ngẫu nhiên cộng thêm vào thời gian nghỉ giải lao (giây) | `0.0` |
-| `delay_between_images_sec` | Thời gian nghỉ nhẹ sau mỗi lượt tải ảnh (giây) | `0.15` |
+| `delay_between_images_sec` | Thời gian nghỉ sau mỗi lượt tải ảnh (giây) | `0.65` |
+| `durable_min_delay_between_images_sec` | Worker dùng giá trị lớn hơn giữa mức sàn này và `delay_between_images_sec`. Với nhiều worker, cùng khoảng nghỉ cũng áp dụng giữa hai lượt bắt đầu tải ảnh của cả lô. | `1.25` |
 | `download_concurrency` | Số luồng tải ảnh đồng thời từ CDN (`asyncio.Semaphore`) | `3` |
 | `menu_resolution` | Độ phân giải ảnh Menu từ Google CDN (`s2048` = 2048px nét, không `-p` crop) | `s2048` |
 | `general_resolution` | Độ phân giải ảnh General từ Google CDN (`s1600` = nét 2K, không crop) | `s1600` |
@@ -263,8 +273,9 @@ Nếu không truyền `--run-dir`, `--profiles-dir`, `--input`, tool tự lấy 
 | `workers\worker_0N\checkpoint.json` | Cờ tiến độ chung của worker |
 | `workers\worker_0N\state.flags\vendor-<vị trí>.json` | Cờ chi tiết của từng quán |
 | `workers\worker_0N\state.json` | Kết quả từng quán và hàng chờ chạy bù |
+| `workers\worker_0N\review.json` | CAPTCHA đang chờ xác minh và mốc `Retry-After` riêng của worker |
 | `workers\worker_0N\logs\` | Nhật ký riêng của từng worker |
-| `manifest.json`, `traffic.json` | Cấu hình phiên, trạng thái worker, cooldown chung và yêu cầu xác minh |
+| `manifest.json`, `traffic.json` | Cấu hình phiên, trạng thái worker và giới hạn lưu lượng chung |
 | `merged\` | Nơi chứa ảnh chính của phiên 2 worker mới |
 | `merged-checksums.json` | Kích thước và SHA-256 của ảnh và metadata sau khi xác minh |
 
@@ -285,14 +296,14 @@ Mở cửa sổ PowerShell thứ hai tại thư mục repo:
 .\.venv\Scripts\python.exe multi_worker.py --resume
 ```
 
-- `--resume --worker-id 2`: chỉ tiếp tục riêng worker 02 sau khi supervisor cũ đã thoát.
+- `--resume --worker-id 2`: chỉ tiếp tục riêng worker 02. Khi dùng `--acknowledge-review` để tiếp tục sau CAPTCHA, lệnh này có thể gửi yêu cầu cho supervisor đang chạy.
 - `--merge`: kiểm tra và xác minh lại `merged\` tại chỗ sau khi tất cả quán đã chốt.
 
 ### 5. Xử lý lỗi thường gặp trên Windows
 
 - **Lỗi `Profile đang được một tiến trình khác sử dụng`**: một worker hoặc cửa sổ `login_account.py` khác đang giữ profile/cổng CDP đó. Hãy đóng trình duyệt hoặc chạy `--stop` chờ phiên cũ thoát hẳn trước khi mở lại.
 - **Lỗi `Phiên đã tồn tại. Dùng --resume...`**: thư mục `--run-dir` đã có `manifest.json` từ lần chạy trước. Dùng `--resume` để chạy tiếp, hoặc chọn đường dẫn `--run-dir` mới nếu muốn cào phiên mới.
-- **Google yêu cầu xác minh (CAPTCHA / review)**: mở `traffic.json` trong `$RUN_DIR` để xem `worker` nào bị gắn cờ, đợi phiên dừng hẳn, chạy lại `login_account.py --profile-dir "$PROFILES\chrome_profile_worker_0N"` để xác minh, đóng Chromium rồi chạy `multi_worker.py --run-dir "$RUN_DIR" --resume --acknowledge-review`.
+- **Google yêu cầu xác minh (CAPTCHA / review)**: dùng `--status` để xem `review` và `retry_not_before` của từng worker. CAPTCHA và `Retry-After` của trang xác minh chỉ áp dụng cho worker gặp lỗi. Thời gian chờ chung vẫn áp dụng cho HTTP 429/503 thông thường. Khi worker cần xác minh đã nhả khóa profile, mở `login_account.py --profile-dir "$PROFILES\chrome_profile_worker_0N"` để xác minh thủ công rồi đóng Chromium. Chạy `multi_worker.py --run-dir "$RUN_DIR" --resume --worker-id N --acknowledge-review` với số worker đã xác minh. Có thể gửi lệnh trong khi supervisor đang chạy worker khác. Worker khác đang chờ xác minh vẫn giữ nguyên checkpoint.
 - **Đường dẫn có dấu cách hoặc tiếng Việt**: luôn đặt biến đường dẫn trong dấu ngoặc kép `"..."` khi truyền vào PowerShell (ví dụ `"$RUN_DIR"`, `"$PROFILES"`).
 
 ---

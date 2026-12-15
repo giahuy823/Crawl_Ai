@@ -5,6 +5,7 @@ from contextlib import AsyncExitStack
 from datetime import datetime
 import json
 import os
+from pathlib import Path
 import random
 import subprocess
 import time
@@ -21,7 +22,7 @@ from crawl_images import (
     sanitize_vendor_name,
 )
 from crawler_http_diagnostics import HttpDiagnostics
-from multi_worker_control import TrafficPaused, atomic_json, current_traffic
+from multi_worker_control import TrafficPaused, atomic_json, current_traffic, is_transient_io, read_json
 from crawler_retry import (
     MAX_RETRIES, RETRY_DELAY, RETRY_JITTER, CrawlFailure, RetryPolicy, VendorAttempt,
     connection_failure, record_vendor_failure,
@@ -232,8 +233,7 @@ def _default_flag_state() -> dict:
 def load_flag(flag_file: str) -> dict:
     """Đọc file cờ checkpoint gọn nhẹ; nếu không tồn tại sẽ chạy lại từ đầu."""
     try:
-        with open(flag_file, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = read_json(Path(flag_file))
     except FileNotFoundError:
         return _default_flag_state()
     try:
@@ -407,6 +407,8 @@ async def _process_vendor_with_retry(
                 f"Quá thời gian xử lý vendor ({vendor_hard_timeout:.0f}s)", "browser_hang", retryable=True
             )
         except Exception as exc:
+            if current_traffic.get() and isinstance(exc, OSError) and is_transient_io(exc):
+                raise
             res = {}
             state.failure = connection_failure(str(exc) or type(exc).__name__)
 

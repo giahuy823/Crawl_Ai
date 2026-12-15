@@ -13,7 +13,6 @@ import signal
 import socket
 import subprocess
 import sys
-from tempfile import NamedTemporaryFile
 import time
 
 from crawl4ai import AsyncWebCrawler
@@ -23,8 +22,8 @@ from crawl_images import (
     _indexed_image_exists, _normalize_image_format, _normalize_resolution_param,
     _read_output_json, _write_output_json, create_browser_config, create_image_http_client, recover_image_index,
 )
-from crawler_retry import CrawlFailure, RetryPolicy, VendorAttempt, record_vendor_failure
-from multi_worker_control import TrafficPaused, current_traffic, exclusive_lock, sync_directory
+from crawler_retry import CrawlFailure, RetryPolicy, VendorAttempt, is_verification_challenge, record_vendor_failure
+from multi_worker_control import TrafficPaused, atomic_json, current_traffic, exclusive_lock, is_transient_io, read_json, sync_directory
 
 
 OUTAGE_DELAYS = (300, 900, 1800, 3600)
@@ -97,7 +96,7 @@ class Ledger:
         self.config = config
         identity = work_identity(config, target)
         if self.path.exists():
-            self.data = json.loads(self.path.read_text(encoding="utf-8"))
+            self.data = read_json(self.path)
             if self.data["identity"] != identity:
                 raise ValueError("Danh sách vendor hoặc cấu hình ảnh khác với phiên đã lưu.")
             if not self.flags.is_dir():
@@ -148,27 +147,7 @@ class Ledger:
         self.save()
 
     def save(self):
-        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent, delete=False) as handle:
-            temporary = Path(handle.name)
-            try:
-                json.dump(self.data, handle, ensure_ascii=False, separators=(",", ":"))
-                handle.flush()
-                os.fsync(handle.fileno())
-                handle.close()
-                for replace_try in range(12):
-                    try:
-                        os.replace(temporary, self.path)
-                        break
-                    except PermissionError:
-                        if replace_try == 11:
-                            raise
-                        time.sleep(0.04)
-                sync_directory(self.path.parent)
-            finally:
-                try:
-                    temporary.unlink(missing_ok=True)
-                except OSError:
-                    pass
+        atomic_json(self.path, self.data, separators=(",", ":"))
 
     def flag_path(self, row):
         return self.flags / f"vendor-{row['index']}.json"
@@ -354,11 +333,39 @@ class Ledger:
 
 
 async def run(ledger, config, logger, args):
-    if ledger.data["review"] and args.resume_after_review:
-        row = ledger.data["rows"][ledger.data["review"] - 1]
-        row.update(status="retry", eligible_at=0.0)
+    traffic = current_traffic.get()
+    if traffic:
+        # Old multi-worker runs classified these storage failures as permanent vendor errors.
+        interrupted = [row for row in ledger.data["rows"] if row["status"] == "manual" and
+                       (row.get("reason") or "").startswith(("[Errno 5]", "Không ghi được ảnh hoặc JSON: [Errno 5]"))]
+        for row in interrupted:
+            row.update(status="retry", attempts=0, eligible_at=0.0)
+        if interrupted:
+            ledger.save()
+    pending_review = None
+    if traffic and traffic.review_path.is_file():
+        if not args.resume_after_review:
+            return 2
+        pending_review = json.loads(traffic.review_path.read_bytes())
+    if args.resume_after_review and (pending_review or ledger.data["review"]):
+        vendor = (pending_review or {}).get("vendor") or {}
+        index = ledger.data["review"] or vendor.get("index")
+        if index:
+            row = ledger.data["rows"][index - 1]
+            if row["status"] not in ("done", "empty"):
+                reason = (pending_review or {}).get("reason") or row.get("reason") or ""
+                if is_verification_challenge(reason) and (ledger.data["review"] or row["attempts"]):
+                    # The blocked request consumed a try. Restore it once, including for
+                    # checkpoints written before this fix, so resume can retry the vendor.
+                    row["tries"] = max(0, row["tries"] - 1)
+                row.update(status="retry", attempts=0, eligible_at=0.0)
+        if pending_review:
+            ledger.data["blocked_until"] = max(ledger.data["blocked_until"], pending_review.get("until", 0.0))
         ledger.data["review"] = None
         ledger.save()
+        if pending_review:
+            traffic.review_path.unlink()
+            sync_directory(traffic.review_path.parent)
     if not ledger.data["review"]:
         for row in ledger.data["rows"][args.from_index - 1:args.through]:
             if row["status"] in ("pending", "retry") and row["tries"] >= MAX_VENDOR_TRIES:
@@ -374,7 +381,6 @@ async def run(ledger, config, logger, args):
         f"Chạy bù lỗi thường chờ {RETRY_QUEUE_DELAY}s (lượt 1–{LATE_RETRY_START - 1}), "
         f"{LATE_RETRY_DELAY}s (lượt {LATE_RETRY_START}–{MAX_VENDOR_TRIES}); 429/503 tối thiểu {OUTAGE_DELAYS[0] // 60} phút."
     )
-    traffic = current_traffic.get()
     browser = create_browser_config(profile_dir=args.profile_dir, headless=True, verbose=False)
     with socket.socket() as probe:
         port = getattr(args, "cdp_port", 0)
@@ -481,6 +487,11 @@ async def run(ledger, config, logger, args):
                     traffic.activity("waiting")
                     await traffic.wait()
                     continue
+                except OSError as exc:
+                    if traffic and is_transient_io(exc):
+                        row["attempts"], row["tries"] = previous
+                        ledger.save()
+                    raise
                 finally:
                     if traffic:
                         traffic.release_maps()
@@ -509,7 +520,7 @@ async def run(ledger, config, logger, args):
                     capped = row["tries"] >= max_tries
                     exhausted = row["attempts"] > policy.max_retries or capped
                     ledger.failed(row, failure, policy, exhausted)
-                    if traffic and failure.status in (429, 503):
+                    if traffic and failure.uses_shared_http_cooldown:
                         traffic.extend(ledger.data["blocked_until"], failure.reason)
                     if exhausted or not failure.retryable or failure.stop_batch:
                         record_vendor_failure(logger.log_file, vendor, failure.reason, min(row["tries"] - 1, policy.max_retries))

@@ -5,8 +5,9 @@ import asyncio
 from collections import Counter
 from contextlib import ExitStack
 import ctypes
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -18,11 +19,24 @@ import sys
 import tempfile
 from tempfile import TemporaryDirectory
 import time
+import traceback
 from types import SimpleNamespace
 from urllib.parse import parse_qs, unquote, urlsplit
 import psutil
 
-from multi_worker_control import atomic_json, current_traffic, exclusive_lock, profile_lock, read_json, sync_directory, Traffic
+from crawler_retry import is_verification_challenge
+from multi_worker_control import (
+    Traffic,
+    atomic_json,
+    current_traffic,
+    exclusive_lock,
+    is_transient_io,
+    profile_lock,
+    read_json,
+    retry_file_io,
+    sync_directory,
+    worker_review_path,
+)
 
 
 VERSION = 1
@@ -36,12 +50,22 @@ def digest(path):
         return file_digest(source, "sha256").hexdigest()
 
 
+def cache_directory(root, name):
+    base = os.environ.get("CRAWL_AI_LOCAL_CACHE")
+    if base:
+        return Path(base).resolve() / root.name / name
+    return root / name
+
+
 def worker_dir(root, worker_id):
     return root / "workers" / f"worker_{worker_id:02}"
 
 
 def read_if_present(path, default):
-    return read_json(path) if path.exists() else default
+    try:
+        return read_json(path)
+    except FileNotFoundError:
+        return default
 
 
 def place_keys(url):
@@ -193,6 +217,12 @@ def merged_vendor_name(vendor):
     return f"{stt} - {title or 'Restaurant'}"
 
 
+def guest_profiles(root):
+    # Colab may replace the VM. Keep browser state outside the mounted Drive.
+    key = sha256(os.fsencode(root.resolve())).hexdigest()[:24]
+    return REPO / "data" / "multi_worker" / "guest-profiles" / key
+
+
 def prepare(root, args):
     saved_worker_data = ("state.json", "state.flags", "checkpoint.json", "output")
     merged = root / "merged"
@@ -211,7 +241,10 @@ def prepare(root, args):
     if digest(args.input) != input_before:
         raise ValueError("Danh sách nguồn thay đổi trong lúc đọc.")
     groups, duplicates = partition(vendors, args.workers, start_index=from_index)
-    if args.profiles_dir is not None:
+    guest = getattr(args, "guest", False)
+    if guest:
+        profiles = guest_profiles(root)
+    elif args.profiles_dir is not None:
         profiles = args.profiles_dir
     elif (root / "profiles").is_dir():
         profiles = root / "profiles"
@@ -220,7 +253,10 @@ def prepare(root, args):
         profiles = default_profiles if default_profiles.is_absolute() else (REPO / default_profiles)
     profiles = profiles.resolve()
     profile_dirs = [profiles / f"chrome_profile_worker_{i:02}" for i in range(1, args.workers + 1)]
-    if any(p.is_symlink() or not (p / ".activated").is_file() for p in profile_dirs):
+    config.pop("guest_profile", None)
+    if guest:
+        config["guest_profile"] = True
+    elif any(p.is_symlink() or not (p / ".activated").is_file() for p in profile_dirs):
         missing = [str(p) for p in profile_dirs if p.is_symlink() or not (p / ".activated").is_file()]
         raise ValueError("Cần kích hoạt thủ công profile riêng: " + ", ".join(missing))
     ports = choose_ports(args.workers)
@@ -281,7 +317,12 @@ def verify_worker(root, worker, *, require_profile=True):
         if digest(name) != expected:
             raise ValueError(f"Dữ liệu đã chốt của worker {worker['id']} bị thay đổi: {name.name}.")
     profile = Path(worker["profile"])
-    if require_profile and (profile.is_symlink() or not (profile / ".activated").is_file()):
+    if require_profile and read_json(directory / "config.json").get("guest_profile"):
+        expected = guest_profiles(root) / f"chrome_profile_worker_{worker['id']:02}"
+        if profile != expected or profile.resolve() != expected:
+            raise ValueError("Đường dẫn profile khách không hợp lệ.")
+        profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+    elif require_profile and (profile.is_symlink() or not (profile / ".activated").is_file()):
         raise ValueError(f"Profile của worker {worker['id']} chưa kích hoạt hoặc không còn đúng đường dẫn.")
     return directory, profile
 
@@ -370,7 +411,9 @@ def worker_main(root, worker_id, supervisor_pid, acknowledge_review):
     maps_slots = min(2, worker_count)
     # A zero local delay must not let the two-slot batch fire navigations in a burst.
     spacing = max(1.0 if maps_slots == 2 else 0.0, spacing)
-    traffic = Traffic(root, worker_id, spacing, durable.OUTAGE_DELAYS[0], maps_slots=maps_slots)
+    image_spacing = max(config["delay_between_images_sec"], config.get("durable_min_delay_between_images_sec", 1.0))
+    traffic = Traffic(root, worker_id, spacing, durable.OUTAGE_DELAYS[0], maps_slots=maps_slots,
+                      image_spacing=image_spacing if worker_count > 1 else 0.0)
     args = SimpleNamespace(profile_dir=str(profile), cdp_port=port, from_index=1, through=worker["count"],
                            single_pass=False, resume_after_review=acknowledge_review)
     token = current_traffic.set(traffic)
@@ -388,6 +431,7 @@ def worker_main(root, worker_id, supervisor_pid, acknowledge_review):
         return 130
     except Exception as exc:
         print(f"Worker {worker_id}: {exc}", file=sys.stderr)
+        traceback.print_exc()
         return 75
     finally:
         current_traffic.reset(token)
@@ -403,6 +447,7 @@ def progress(root, manifest):
         count["pending"] += worker["count"] - len(rows)
         metrics = read_if_present(directory / "metrics.json", {})
         activity = read_if_present(directory / "activity.json", {})
+        review = read_if_present(worker_review_path(root, worker["id"]), None)
         record = {
             "id": worker["id"], "assigned": worker["count"], "status": worker["status"],
             **{key: count[key] for key in ("done", "empty", "pending", "retry", "manual")},
@@ -416,6 +461,7 @@ def progress(root, manifest):
             "http_429": metrics.get("http_429", 0), "http_503": metrics.get("http_503", 0),
             "captcha": metrics.get("captcha", 0), "image_attempts": metrics.get("image", 0),
             "image_responses_ok": metrics.get("image_ok", 0), "maps_attempts": metrics.get("maps", 0),
+            "review": review, "retry_not_before": float(max(state.get("blocked_until", 0), (review or {}).get("until", 0))),
             "elapsed_seconds": round(worker.get("elapsed", 0) + (
                 max(0, time.time() - worker["launched"]) if worker["status"] == "running" else 0
             )),
@@ -690,6 +736,69 @@ def _format_worker_terminal_line(number, raw_line):
     return f"[W{number} {ts}] {body}"
 
 
+def migrate_worker_reviews(root, traffic):
+    legacy = traffic.pop("worker_reviews", {})
+    shared = traffic["review"]
+    if shared and is_verification_challenge(shared["reason"]):
+        legacy.setdefault(str(shared["worker"]), shared)
+        traffic["review"] = None
+    for key, review in legacy.items():
+        path = worker_review_path(root, int(key))
+        if traffic.get("worker") == int(key) and traffic.get("reason") == review["reason"]:
+            review = {**review, "until": max(review.get("until", 0), traffic["until"])}
+            traffic.update(until=0, recovery=False, reason=None, worker=None)
+        if not path.exists():
+            atomic_json(path, review)
+
+
+def review_resume_request(root, worker_id):
+    path = worker_review_path(root, worker_id)
+    try:
+        return path.with_name(f"resume-{digest(path)}.json")
+    except FileNotFoundError:
+        return None
+
+
+def acquire_supervisor(root, stack, args):
+    lock_path = root / "supervisor.lock"
+    try:
+        return stack.enter_context(exclusive_lock(lock_path))
+    except BlockingIOError:
+        if not (args.resume and args.worker_id and args.acknowledge_review):
+            raise
+
+    manifest = read_json(root / "manifest.json")
+    if manifest["version"] != VERSION or args.worker_id > len(manifest["workers"]):
+        raise ValueError("Worker không thuộc phiên đã chốt.")
+    worker = manifest["workers"][args.worker_id - 1]
+    request = review_resume_request(root, args.worker_id)
+    if not request:
+        raise ValueError(f"Worker {args.worker_id} không có CAPTCHA đang chờ xác minh.")
+    _, profile = verify_worker(root, worker)
+    with profile_lock(profile):
+        if review_resume_request(root, args.worker_id) != request:
+            raise ValueError(f"Yêu cầu xác minh của worker {args.worker_id} đã thay đổi.")
+        atomic_json(request, {"requested_at": time.time()})
+
+    # The existing supervisor normally starts the worker. If it exits at the
+    # same time this command arrives, take over the still-pending request here.
+    deadline = time.monotonic() + 5
+    while request.exists() and time.monotonic() < deadline:
+        try:
+            lock = stack.enter_context(exclusive_lock(lock_path))
+        except BlockingIOError:
+            time.sleep(0.1)
+            continue
+        if request.exists():
+            if review_resume_request(root, args.worker_id) != request:
+                request.unlink(missing_ok=True)
+                raise ValueError(f"Yêu cầu xác minh của worker {args.worker_id} đã thay đổi.")
+            return lock
+        break
+    print(f"Đã gửi yêu cầu tiếp tục riêng worker {args.worker_id}. Dùng --status để theo dõi.", flush=True)
+    return None
+
+
 def supervise(root, manifest, selected, lock, acknowledge_review):
     from durable_crawler import RESTART_DELAY
 
@@ -705,12 +814,17 @@ def supervise(root, manifest, selected, lock, acknowledge_review):
         worker_dir(root, w["id"]) / STATE_NAME, {}
     ).get("review")}
     with control.transaction() as traffic:
-        if traffic["review"]:
-            review_workers.add(traffic["review"]["worker"])
-        if review_workers and (not acknowledge_review or not review_workers <= selected):
-            raise ValueError(f"Xác minh thủ công và chọn các worker sau để tiếp tục: {sorted(review_workers)}.")
-        if review_workers:
+        migrate_worker_reviews(root, traffic)
+        review_workers.update(w["id"] for w in manifest["workers"] if worker_review_path(root, w["id"]).is_file())
+        shared_review = traffic["review"]
+        if shared_review:
+            number = shared_review["worker"]
+            if not acknowledge_review or number not in selected:
+                raise ValueError(f"Xác minh thủ công và chọn worker {number} để tiếp tục.")
+            review_workers.add(number)
             traffic["review"] = None
+        acknowledged = review_workers & selected if acknowledge_review else set()
+    review_workers -= acknowledged
     stop_path.unlink(missing_ok=True)
     active, restart_at, failures = {}, {}, Counter()
     log_paths, log_offsets, log_remainders, last_printed = {}, {}, {}, {}
@@ -776,11 +890,14 @@ def supervise(root, manifest, selected, lock, acknowledge_review):
     manifest["status"] = "running"
     workers = {w["id"]: w for w in manifest["workers"]}
     waiting = set()
+    last_finished = {}
     for number, worker in workers.items():
         state = read_if_present(worker_dir(root, number) / STATE_NAME, {"rows": []})
-        complete = len(state["rows"]) == worker["count"] and all(r["status"] in ("done", "empty") for r in state["rows"])
-        worker.update(status="complete" if complete else "paused", pid=None)
-        if number in selected and not complete:
+        last_finished[number] = sum(row["status"] in ("done", "empty") for row in state["rows"])
+        complete = len(state["rows"]) == last_finished[number] == worker["count"]
+        status = "review" if number in review_workers else "paused"
+        worker.update(status="complete" if complete else status, pid=None)
+        if number in selected and not complete and number not in review_workers:
             waiting.add(number)
 
     def save():
@@ -808,6 +925,15 @@ def supervise(root, manifest, selected, lock, acknowledge_review):
                         signalled[number] = time.monotonic()
                     elif time.monotonic() - signalled[number] > 35:
                         child.kill()
+            else:
+                for number, worker in workers.items():
+                    if worker["status"] == "review" and number not in active:
+                        request = review_resume_request(root, number)
+                        if request and request.is_file():
+                            acknowledged.add(number)
+                            waiting.add(number)
+                            failures.pop(number, None)
+                            restart_at.pop(number, None)
             for number in sorted(waiting):
                 if time.monotonic() < restart_at.get(number, 0):
                     continue
@@ -815,11 +941,13 @@ def supervise(root, manifest, selected, lock, acknowledge_review):
                 directory = worker_dir(root, number)
                 command = [sys.executable, "-u", __file__, "--run-dir", str(root), "--_worker",
                            str(number), "--_parent", str(os.getpid())]
-                if number in review_workers:
+                request = None
+                if number in acknowledged:
                     command.append("--acknowledge-review")
+                    request = review_resume_request(root, number)
                 env = {
                     **os.environ,
-                    "CRAWL4_AI_BASE_DIRECTORY": str(directory / "cache"),
+                    "CRAWL4_AI_BASE_DIRECTORY": str(cache_directory(root, f"workers/worker_{number:02}/cache")),
                     "CRAWL4AI_NO_CLOUD_NOTICE": "1",
                     "PYTHONUTF8": "1",
                     "PYTHONIOENCODING": "utf-8",
@@ -837,15 +965,32 @@ def supervise(root, manifest, selected, lock, acknowledge_review):
                     popen_kwargs["pass_fds"] = (lock.fileno(),)
                 log_path = directory / "logs" / "terminal.log"
                 log_paths[number] = log_path
-                log_offsets[number] = log_path.stat().st_size if log_path.is_file() else 0
+                try:
+                    with retry_file_io(log_path.open, "a", encoding="utf-8") as log:
+                        log_offsets[number] = retry_file_io(os.fstat, log.fileno()).st_size
+                        child = subprocess.Popen(command, stdout=log, **popen_kwargs)
+                except OSError as exc:
+                    if not is_transient_io(exc):
+                        raise
+                    traceback.print_exc()
+                    failures[number] += 1
+                    if failures[number] <= 2:
+                        restart_at[number] = time.monotonic() + RESTART_DELAY
+                        worker["status"] = "restarting"
+                    else:
+                        waiting.remove(number)
+                        worker["status"] = "failed"
+                        worker["exit_code"] = 75
+                    save()
+                    continue
                 log_remainders[number] = ""
-                with log_path.open("a", encoding="utf-8") as log:
-                    child = subprocess.Popen(command, stdout=log, **popen_kwargs)
-                    print(f"Worker {number:02} PID {child.pid}", flush=True)
+                print(f"Worker {number:02} PID {child.pid}", flush=True)
                 active[number] = child
                 waiting.remove(number)
                 worker.update(status="running", pid=child.pid, launched=time.time())
                 save()
+                if request:
+                    request.unlink(missing_ok=True)
                 break
             for number, child in list(active.items()):
                 _drain_worker_logs(number)
@@ -856,12 +1001,22 @@ def supervise(root, manifest, selected, lock, acknowledge_review):
                 worker = workers[number]
                 worker["elapsed"] = worker.get("elapsed", 0) + time.time() - worker["launched"]
                 worker.update(pid=None, exit_code=code)
-                state = read_if_present(worker_dir(root, number) / STATE_NAME, {"rows": []})
-                completed = len(state["rows"]) == worker["count"] and all(
-                    row["status"] in ("done", "empty") for row in state["rows"])
+                try:
+                    state = read_if_present(worker_dir(root, number) / STATE_NAME, {"rows": []})
+                except OSError as exc:
+                    if not is_transient_io(exc):
+                        raise
+                    traceback.print_exc()
+                    state = {"rows": []}
+                    code = worker["exit_code"] = 75
+                finished = sum(row["status"] in ("done", "empty") for row in state["rows"])
+                if finished > last_finished[number]:
+                    last_finished[number] = finished
+                    failures.pop(number, None)
+                completed = len(state["rows"]) == finished == worker["count"]
                 if completed:
                     worker["status"] = "complete"
-                elif state.get("review") or number == review_worker:
+                elif state.get("review") or number == review_worker or worker_review_path(root, number).is_file():
                     worker["status"] = "review"
                 elif stopping or new_review:
                     worker["status"] = "paused"
@@ -890,7 +1045,8 @@ def supervise(root, manifest, selected, lock, acknowledge_review):
                 _drain_worker_logs(number, flush_partial=True)
         for sig, handler in old_handlers.items():
             signal.signal(sig, handler)
-    manifest["status"] = "review" if read_json(root / "traffic.json")["review"] else "paused"
+    has_review = read_json(root / "traffic.json")["review"] or any(w["status"] == "review" for w in workers.values())
+    manifest["status"] = "review" if has_review else "paused"
     save()
     if all(worker["status"] == "complete" for worker in workers.values()):
         merge_output(root, manifest)
@@ -918,7 +1074,11 @@ def cli(args):
         raise ValueError("--run-dir cần một thư mục phiên riêng.")
     manifest_path = root / "manifest.json"
     if args._worker is not None:
-        return worker_main(root, args._worker, args._parent, args.acknowledge_review)
+        try:
+            return worker_main(root, args._worker, args._parent, args.acknowledge_review)
+        except OSError:
+            traceback.print_exc()
+            return 75
     if args.status or args.stop:
         manifest = read_json(manifest_path)
         if args.stop:
@@ -929,8 +1089,11 @@ def cli(args):
     if not manifest_path.exists() and not args.workers:
         raise ValueError("Chưa có phiên này. Dùng --workers để tạo phiên mới.")
     root.mkdir(parents=True, mode=0o700, exist_ok=True)
-    os.environ["CRAWL4_AI_BASE_DIRECTORY"] = str(root / "supervisor_cache")
-    with exclusive_lock(root / "supervisor.lock") as lock:
+    os.environ["CRAWL4_AI_BASE_DIRECTORY"] = str(cache_directory(root, "supervisor_cache"))
+    with ExitStack() as stack:
+        lock = acquire_supervisor(root, stack, args)
+        if lock is None:
+            return 0
         if args.workers:
             if manifest_path.exists():
                 raise ValueError("Phiên đã tồn tại. Dùng --resume và giữ nguyên phân công.")
@@ -942,6 +1105,9 @@ def cli(args):
         if args.merge:
             merge_output(root, manifest)
             return 0
+        if args.request_interval:
+            with Traffic(root, 1, 0, 0).transaction() as state:
+                state["request_interval_sec"] = args.request_interval
         selected = {args.worker_id} if args.worker_id else {w["id"] for w in manifest["workers"]}
         return supervise(root, manifest, selected, lock, args.acknowledge_review)
 
@@ -961,11 +1127,22 @@ def main():
     parser.add_argument("--input", type=lambda value: Path(value).resolve())
     parser.add_argument("--config", type=lambda value: Path(value).resolve(), default=REPO / "config/crawler_config.json")
     parser.add_argument("--profiles-dir", type=Path)
+    parser.add_argument("--guest", action="store_true", help="Khởi tạo lô với profile khách riêng trên máy chạy.")
     parser.add_argument("--limit", type=int, help="Giới hạn số bản ghi từ vị trí bắt đầu (tính cả bản ghi invalid).")
     parser.add_argument("--from-index", type=int, default=None, help="Vị trí bắt đầu theo thứ tự trong JSON nguồn (từ 1, chỉ dùng với --workers).")
     parser.add_argument("--worker-id", type=int, choices=(1, 2, 3))
     parser.add_argument("--acknowledge-review", action="store_true")
+    parser.add_argument("--request-interval", nargs=2, type=float, metavar=("MIN", "MAX"),
+                        help="Khoảng cách ngẫu nhiên trong lô, tính riêng giữa các lượt Maps và giữa các lượt tải ảnh (giây).")
     args = parser.parse_args()
+    if args.guest and (not args.workers or args.profiles_dir is not None):
+        parser.error("--guest chỉ dùng cho lô mới và không dùng cùng --profiles-dir.")
+    if args.request_interval:
+        low, high = args.request_interval
+        if not ((args.workers or args.resume) and not args.worker_id):
+            parser.error("--request-interval chỉ dùng khi khởi tạo hoặc resume toàn lô.")
+        if not (0 <= low <= high and math.isfinite(high)):
+            parser.error("--request-interval cần hai số hữu hạn với 0 <= MIN <= MAX.")
     if (args.limit is not None and args.limit < 1) or (args.worker_id and not args.resume):
         parser.error("--limit phải dương. --worker-id chỉ dùng với --resume.")
     if args.from_index is not None and (args.from_index < 1 or not args.workers):

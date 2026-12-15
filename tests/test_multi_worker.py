@@ -1,4 +1,5 @@
 import asyncio
+import errno
 from contextlib import asynccontextmanager
 import json
 import os
@@ -7,11 +8,11 @@ from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
-from multi_worker import merge_output, partition, prepare, worker_dir
+from multi_worker import merge_output, partition, prepare, review_resume_request, supervise, verify_worker, worker_dir
 from multi_worker_control import Traffic, TrafficPaused, current_traffic, atomic_json, exclusive_lock
-from crawler_retry import CrawlFailure, http_failure
+from crawler_retry import CrawlFailure, http_failure, verification_failure
 
 
 class MultiWorkerTests(TestCase):
@@ -36,6 +37,54 @@ class MultiWorkerTests(TestCase):
     def prepare(self, workers=2):
         return prepare(self.root, SimpleNamespace(config=self.config, input=self.source,
                                                   profiles_dir=None, limit=None, workers=workers))
+
+    def test_guest_profiles_recreated_after_runtime_loss_without_activating_them(self):
+        local = Path(self.enterContext(TemporaryDirectory()))
+        args = SimpleNamespace(config=self.config, input=self.source, profiles_dir=None,
+                               limit=None, workers=2, guest=True)
+        with patch("multi_worker.REPO", local):
+            manifest = prepare(self.root, args)
+            for worker in manifest["workers"]:
+                directory, profile = verify_worker(self.root, worker)
+                self.assertTrue(profile.is_relative_to(local))
+                self.assertFalse((profile / ".activated").exists())
+                profile.rmdir()
+                verify_worker(self.root, worker)
+                self.assertTrue(profile.is_dir())
+                self.assertTrue(directory.is_relative_to(self.root))
+            self.assertNotEqual(*[worker["profile"] for worker in manifest["workers"]])
+            with self.assertRaises(ValueError):
+                verify_worker(self.root, {**worker, "profile": str(self.root / "unexpected")})
+
+    def test_login_requires_matching_profile_and_honors_review_deadline(self):
+        from login_account import review_url
+        worker = self.prepare(1)["workers"][0]
+        directory = worker_dir(self.root, 1)
+        atomic_json(directory / "state.json", {"review": 2, "rows": [{"vendor": v} for v in self.vendors]})
+        self.assertEqual(review_url(self.root, 1, worker["profile"]), self.vendors[1]["url"])
+        with self.assertRaises(ValueError):
+            review_url(self.root, 1, self.root / "other")
+        atomic_json(directory / "review.json", {"until": time.time() + 60})
+        with self.assertRaisesRegex(ValueError, "đợi"):
+            review_url(self.root, 1, worker["profile"])
+
+    def test_atomic_checkpoint_retries_transient_replace_error(self):
+        from os import replace
+
+        target = self.root / "checkpoint.json"
+        atomic_json(target, {"current_index": 1})
+
+        def replace_with_fault(source, destination):
+            self.assertEqual(json.loads(target.read_text()), {"current_index": 1})
+            if writer.call_count == 1:
+                raise OSError(errno.EIO, "injected error", str(destination))
+            replace(source, destination)
+
+        with patch("multi_worker_control.os.replace", side_effect=replace_with_fault) as writer:
+            atomic_json(target, {"current_index": 2})
+        self.assertEqual(writer.call_count, 2)
+        self.assertEqual(json.loads(target.read_text()), {"current_index": 2})
+        self.assertFalse(list(self.root.glob(".crawl-ai-*.tmp")))
 
     def test_partition_is_balanced_and_deduplicates_map_aliases(self):
         vendors = [{"stt": n, "url": f"https://google.com/maps?cid={n}"} for n in range(1, 1001)]
@@ -67,14 +116,53 @@ class MultiWorkerTests(TestCase):
             pass
         self.assertEqual(one.metrics["http_429"], 1)
 
-    def test_captcha_blocks_other_worker_even_without_retry_after(self):
+    def test_captcha_only_blocks_its_worker_and_records_each_review(self):
         self.prepare()
         one, two = (Traffic(self.root, n, 0, 300) for n in (1, 2))
         with one.request("image") as result:
             result(CrawlFailure("Google CAPTCHA", "blocked", stop_batch=True))
+        with self.assertRaises(TrafficPaused), one.request("image"):
+            pass
+        with two.request("image") as result:
+            result(CrawlFailure("Google yêu cầu xác minh", "blocked", stop_batch=True))
+        state = json.loads((self.root / "traffic.json").read_text())
+        self.assertIsNone(state["review"])
+        self.assertNotIn("worker_reviews", state)
+        self.assertEqual(json.loads(one.review_path.read_text())["worker"], 1)
+        self.assertEqual(json.loads(two.review_path.read_text())["worker"], 2)
+        self.assertEqual(one.metrics["captcha"], 1)
+
+    def test_image_spacing_and_captcha_are_independent(self):
+        self.prepare()
+        one, two = (Traffic(self.root, n, 0, 300, image_spacing=1.25) for n in (1, 2))
+        now = 1000.0
+
+        def advance(seconds):
+            nonlocal now
+            self.assertEqual(seconds, 1.25)
+            now += seconds
+
+        with (patch("multi_worker_control.time.time", side_effect=lambda: now),
+              patch("multi_worker_control.time.sleep", side_effect=advance) as sleep):
+            with one.request("image") as result:
+                result(verification_failure("CAPTCHA", 429, "60"))
+            with two.request("image") as result:
+                result(None)
+            with self.assertRaises(TrafficPaused), one.request("image"):
+                self.fail("Worker awaiting review sent another request")
+        sleep.assert_called_once()
+        self.assertEqual(two.metrics["image_ok"], 1)
+
+    def test_http_403_without_challenge_keeps_shared_review(self):
+        self.prepare()
+        one, two = (Traffic(self.root, n, 0, 300) for n in (1, 2))
+        with one.request("image") as result:
+            result(http_failure(403))
         with self.assertRaises(TrafficPaused), two.request("image"):
             pass
-        self.assertEqual(one.metrics["captcha"], 1)
+        state = json.loads((self.root / "traffic.json").read_text())
+        self.assertEqual(state["review"]["worker"], 1)
+        self.assertFalse(one.review_path.exists())
 
     def test_two_maps_slots_overlap_with_staggered_starts(self):
         self.prepare()
@@ -111,19 +199,138 @@ class MultiWorkerTests(TestCase):
             pass
         self.assertGreater(two.wait_seconds(), 895)
 
-    def test_captcha_in_one_of_two_active_maps_slots_blocks_the_next_requests(self):
+    def test_captcha_with_http_429_does_not_start_a_shared_cooldown(self):
         self.prepare()
         one, two = (Traffic(self.root, n, 0, 300, maps_slots=2) for n in (1, 2))
         one.reserve_maps()
         two.reserve_maps()
         with one.request("maps") as first, two.request("maps") as second:
-            first(CrawlFailure("Google CAPTCHA", "blocked", stop_batch=True))
+            first(CrawlFailure("Google CAPTCHA", "blocked", status=429, stop_batch=True))
             second(None)
+        self.assertEqual(two.wait_seconds(), 0)
         with self.assertRaises(TrafficPaused):
-            two.reserve_maps()
-        with self.assertRaises(TrafficPaused), two.request("image"):
-            pass
+            one.reserve_maps()
+        two.reserve_maps()
+        with two.request("maps") as result:
+            result(None)
         self.assertEqual(one.metrics["captcha"], 1)
+
+    def test_captcha_with_retry_after_persists_only_its_worker_deadline(self):
+        self.prepare()
+        one, two = (Traffic(self.root, n, 0, 300) for n in (1, 2))
+        with one.request("image") as result:
+            with patch.object(one, "transaction", side_effect=AssertionError("CAPTCHA took the shared lock")):
+                result(verification_failure("Google CAPTCHA", 429, "40"))
+        self.assertAlmostEqual(json.loads(one.review_path.read_text())["until"] - time.time(), 40, delta=2)
+        self.assertEqual(two.wait_seconds(), 0)
+        with two.request("image") as result:
+            result(None)
+        with self.assertRaises(TrafficPaused), one.request("image"):
+            pass
+
+    def test_captcha_releases_the_shared_probe_for_the_peer(self):
+        self.prepare()
+        one, two = (Traffic(self.root, n, 0, 300, maps_slots=2) for n in (1, 2))
+        with one.transaction() as state:
+            state["recovery"] = True
+        one.reserve_maps()
+        with one.request("maps") as result:
+            result(verification_failure("Google CAPTCHA", 503, "40"))
+            self.assertIsNone(one.maps_lease)
+            self.assertEqual(two.wait_seconds(), 0)
+            with two.request("image") as peer_result:
+                peer_result(None)
+
+    def test_supervisor_lets_peer_complete_and_resumes_only_acknowledged_worker(self):
+        manifest = self.prepare()
+        children = {}
+
+        def launch(command, **kwargs):
+            number = int(command[command.index("--_worker") + 1])
+            child = children[number] = Mock(pid=10000 + number)
+
+            def poll():
+                state_path = worker_dir(self.root, number) / "state.json"
+                if number == 1 and "--acknowledge-review" not in command:
+                    if 2 not in children:
+                        return None
+                    traffic = Traffic(self.root, 1, 0, 300)
+                    with traffic.request("image") as result:
+                        result(CrawlFailure("Google CAPTCHA", "blocked", stop_batch=True))
+                    atomic_json(state_path, {"review": 1, "rows": [{"status": "manual"}]})
+                    return 2
+                count = manifest["workers"][number - 1]["count"]
+                if "--acknowledge-review" in command:
+                    Traffic(self.root, number, 0, 300).review_path.unlink(missing_ok=True)
+                atomic_json(state_path, {"review": None, "rows": [{"status": "empty"}] * count})
+                return 0
+
+            child.poll.side_effect = poll
+            return child
+
+        with (exclusive_lock(self.root / "supervisor.lock") as lock,
+              patch("multi_worker.subprocess.Popen", side_effect=launch) as popen,
+              patch("multi_worker.time.sleep"), patch("multi_worker.merge_output")):
+            self.assertEqual(supervise(self.root, manifest, {1, 2}, lock, False), 2)
+            self.assertEqual([worker["status"] for worker in manifest["workers"]], ["review", "complete"])
+            children[2].send_signal.assert_not_called()
+            traffic = Traffic(self.root, 1, 0, 300)
+            review = json.loads(traffic.review_path.read_text())
+            traffic.review_path.unlink()
+            deadline = time.time() + 300
+            with traffic.transaction() as state:
+                state.update(review=review, until=deadline, worker=1, reason=review["reason"], recovery=True)
+            self.assertEqual(supervise(self.root, manifest, {2}, lock, False), 2)
+            self.assertEqual(traffic.wait_seconds(), 0)
+            self.assertEqual(json.loads(traffic.review_path.read_text())["until"], deadline)
+            self.assertEqual(popen.call_count, 2)
+            self.assertEqual(supervise(self.root, manifest, {1}, lock, True), 0)
+            self.assertEqual(popen.call_count, 3)
+            self.assertIn("--acknowledge-review", popen.call_args.args[0])
+        self.assertFalse(traffic.review_path.exists())
+
+    def test_supervisor_resumes_reviewed_worker_while_the_peer_is_active(self):
+        manifest = self.prepare()
+        first = Traffic(self.root, 1, 0, 300)
+        workers = manifest["workers"]
+        request = None
+
+        def finish(number):
+            count = workers[number - 1]["count"]
+            atomic_json(worker_dir(self.root, number) / "state.json", {"rows": [{"status": "empty"}] * count})
+            return 0
+
+        def challenge():
+            if workers[1]["status"] != "running":
+                return None
+            with first.request("image") as result:
+                result(verification_failure("Google CAPTCHA", 429, "40"))
+            return 2
+
+        def peer():
+            nonlocal request
+            if request is None and workers[0]["status"] == "review":
+                request = review_resume_request(self.root, 1)
+                atomic_json(request, {})
+            return finish(2) if workers[0]["status"] == "complete" else None
+
+        def resume():
+            self.assertEqual(workers[1]["status"], "running")
+            first.review_path.unlink()
+            return finish(1)
+
+        children = [Mock(pid=10001), Mock(pid=10002), Mock(pid=10003)]
+        for child, poll in zip(children, (challenge, peer, resume)):
+            child.poll.side_effect = poll
+        with (exclusive_lock(self.root / "supervisor.lock") as lock,
+              patch("multi_worker.subprocess.Popen", side_effect=children) as popen,
+              patch("multi_worker.time.sleep"), patch("multi_worker.merge_output")):
+            self.assertEqual(supervise(self.root, manifest, {1, 2}, lock, False), 0)
+
+        self.assertEqual(popen.call_count, 3)
+        self.assertIn("--acknowledge-review", popen.call_args.args[0])
+        children[1].send_signal.assert_not_called()
+        self.assertFalse(request.exists())
 
     def test_503_cannot_shorten_a_persisted_cooldown(self):
         self.prepare()

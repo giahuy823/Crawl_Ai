@@ -14,6 +14,11 @@ RETRY_JITTER = 1.0
 TRANSIENT_HTTP_STATUSES = {408, 425, 429, 500, 502, 503, 504}
 
 
+def is_verification_challenge(reason: str) -> bool:
+    reason = reason.lower()
+    return "captcha" in reason or "xác minh" in reason
+
+
 def retry_after_deadline(header: str | None, now: datetime | None = None) -> float:
     """Convert HTTP Retry-After to a monotonic deadline for this process."""
     if not header:
@@ -38,11 +43,23 @@ class CrawlFailure:
     retry_after: float = 0.0
     stop_batch: bool = False
 
+    @property
+    def requires_worker_review(self) -> bool:
+        return self.stop_batch and is_verification_challenge(self.reason)
+
+    @property
+    def uses_shared_http_cooldown(self) -> bool:
+        return self.status in (429, 503) and not self.requires_worker_review
+
     def defer_remaining_images(self) -> bool:
         return (
             self.stop_batch or self.status == 429 or self.error_type == "gateway_upstream"
             or self.retry_after > time.monotonic()
         )
+
+
+def verification_failure(reason: str, status: int | None, retry_after: str | None) -> CrawlFailure:
+    return CrawlFailure(reason, "blocked", status=status, retry_after=retry_after_deadline(retry_after), stop_batch=True)
 
 
 def http_failure(status: int, retry_after: str | None = None, *, error_body: str = "") -> CrawlFailure:

@@ -1,11 +1,14 @@
 """Crash-safe file coordination for the optional Linux multi-worker runner."""
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
+import errno
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import random
 from tempfile import NamedTemporaryFile
 import time
 
@@ -13,8 +16,22 @@ import time
 current_traffic = ContextVar("current_traffic", default=None)
 
 
+def is_transient_io(exc):
+    return exc.errno in (errno.EIO, errno.EINTR, errno.ESTALE)
+
+
+def retry_file_io(operation, *args, **kwargs):
+    for attempt in range(4):
+        try:
+            return operation(*args, **kwargs)
+        except OSError as exc:
+            if not is_transient_io(exc) or attempt == 3:
+                raise
+            time.sleep(0.1 * 2**attempt)
+
+
 def read_json(path):
-    return json.loads(path.read_bytes())
+    return json.loads(retry_file_io(path.read_bytes))
 
 
 def sync_directory(path):
@@ -22,18 +39,30 @@ def sync_directory(path):
         fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(fd)
+        except OSError as exc:
+            # DriveFS can reject fsync on directories even after a successful file sync.
+            if not os.environ.get("CRAWL_AI_LOCAL_CACHE") or exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.ENOSYS):
+                raise
         finally:
             os.close(fd)
 
 
-def atomic_json(path, data, *, indent=None):
+def atomic_json(path, data, *, indent=None, separators=None):
+    try:
+        retry_file_io(_atomic_json, path, data, indent=indent, separators=separators)
+    except OSError as exc:
+        exc.add_note(f"Atomic JSON write: {path}")
+        raise
+
+
+def _atomic_json(path, data, *, indent, separators):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                             prefix=".crawl-ai-", suffix=".tmp", delete=False) as handle:
         temporary = Path(handle.name)
         try:
-            json.dump(data, handle, ensure_ascii=False, indent=indent)
+            json.dump(data, handle, ensure_ascii=False, indent=indent, separators=separators)
             handle.flush()
             os.fsync(handle.fileno())
             handle.close()
@@ -82,7 +111,14 @@ def exclusive_lock(path, *, blocking=False):
     else:
         import fcntl
 
-        with Path(path).open("a", encoding="utf-8") as handle:
+        # Drive mounts may not support flock. All workers in this runtime share local locks.
+        lock_path = Path(path)
+        local_cache = os.environ.get("CRAWL_AI_LOCAL_CACHE")
+        if local_cache and lock_path.is_relative_to(Path("/content/drive")):
+            directory = Path(local_cache) / "locks"
+            directory.mkdir(parents=True, exist_ok=True)
+            lock_path = directory / sha256(os.fsencode(lock_path.resolve())).hexdigest()
+        with lock_path.open("a", encoding="utf-8") as handle:
             flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
             fcntl.flock(handle, flags)
             yield handle
@@ -96,13 +132,26 @@ class TrafficPaused(Exception):
     """A request was deferred by coordination, rather than failing."""
 
 
+class _ImageSlotPending(TrafficPaused):
+    """Time until the next image start in this batch."""
+
+    def __init__(self, seconds):
+        super().__init__(seconds)
+        self.seconds = seconds
+
+
+def worker_review_path(root, worker_id):
+    return root / "workers" / f"worker_{worker_id:02}" / "review.json"
+
+
 class Traffic:
-    def __init__(self, root, worker_id, spacing, cooldown, *, maps_slots=1):
+    def __init__(self, root, worker_id, spacing, cooldown, *, maps_slots=1, image_spacing=0.0):
         if maps_slots not in (1, 2):
             raise ValueError("Chỉ hỗ trợ một hoặc hai suất điều hướng Maps.")
         self.root = root
         self.worker_id = worker_id
         self.spacing = spacing
+        self.image_spacing = image_spacing
         self.cooldown = cooldown
         self.maps_slots = ("maps.lock", "maps-02.lock")[:maps_slots]
         self.metrics_path = root / "workers" / f"worker_{worker_id:02}" / "metrics.json"
@@ -114,6 +163,7 @@ class Traffic:
         self.vendor = None
         self.activity_path = self.metrics_path.with_name("activity.json")
         self.events_path = self.metrics_path.parent / "logs" / "traffic.jsonl"
+        self.review_path = worker_review_path(root, worker_id)
 
     def event(self, action, **details):
         with self.events_path.open("a", encoding="utf-8") as handle:
@@ -146,7 +196,7 @@ class Traffic:
         await asyncio.sleep(min(5.0, max(0.25, self.wait_seconds())))
 
     def reserve_maps(self):
-        if self.maps_lease is not None:
+        if self.maps_lease is not None or self.review_path.exists():
             raise TrafficPaused
         state = read_json(self.root / "traffic.json")
         if state["review"] or max(state["until"], state["next_maps"], state["next_request"]) > time.time():
@@ -179,8 +229,23 @@ class Traffic:
 
     @contextmanager
     def request(self, phase):
+        # Each durable worker downloads sequentially in its own process.
+        # Release the traffic lock before waiting, then recheck all deadlines.
+        with ExitStack() as stack:
+            while True:
+                try:
+                    outcome = stack.enter_context(self._request_once(phase))
+                    break
+                except _ImageSlotPending as pending:
+                    time.sleep(pending.seconds)
+            yield outcome
+
+    @contextmanager
+    def _request_once(self, phase):
         probe = None
         try:
+            if self.review_path.exists():
+                raise TrafficPaused
             with self.transaction() as state:
                 now = time.time()
                 deadline = max(state["until"], state["next_request"],
@@ -189,6 +254,11 @@ class Traffic:
                     raise TrafficPaused
                 if phase == "maps" and self.maps_lease is None:
                     raise TrafficPaused
+                interval = state.get("request_interval_sec")
+                if phase == "image" and (self.image_spacing > 0 or interval):
+                    remaining = state.get("next_image", 0) - now
+                    if remaining > 0:
+                        raise _ImageSlotPending(remaining)
                 if state["recovery"]:
                     lease = exclusive_lock(self.root / "probe.lock")
                     try:
@@ -199,18 +269,38 @@ class Traffic:
                 if not state["recovery"] and state.get("warmup", 0):
                     state["warmup"] -= 1
                     state["next_request"] = now + max(self.spacing, 1.0)
-                if phase == "maps":
-                    state["next_maps"] = now + self.spacing
+                spacing = self.spacing if phase == "maps" else self.image_spacing
+                if interval:
+                    spacing = max(spacing, random.uniform(*interval))
+                if phase == "maps" or spacing > 0:
+                    state["next_" + phase] = now + spacing
             started = time.monotonic()
 
             def outcome(failure):
+                nonlocal probe
                 now = time.time()
                 status = failure.status if failure else None
-                review = failure.stop_batch if failure else False
+                review = bool(failure and failure.stop_batch)
+                worker_review = bool(failure and failure.requires_worker_review)
                 duration = max(0.0, failure.retry_after - time.monotonic()) if failure else 0
-                if status in (429, 503):
+                if failure and failure.uses_shared_http_cooldown:
                     duration = max(duration, self.cooldown)
-                if review or duration or probe:
+                if worker_review:
+                    # The response has already stopped this navigation. Release shared admission leases
+                    # before persisting the worker's review or its own Retry-After deadline.
+                    if probe:
+                        probe.__exit__(None, None, None)
+                        probe = None
+                    if phase == "maps":
+                        self.release_maps()
+                    until = now + duration if duration else 0.0
+                    if not self.review_path.exists():
+                        atomic_json(self.review_path, {
+                            "worker": self.worker_id, "vendor": self.vendor, "at": now,
+                            "reason": failure.reason, "http_status": status, "until": until,
+                        })
+                    self.event("review", phase=phase, until=until, http_status=status, reason=failure.reason)
+                elif review or duration or probe:
                     with self.transaction() as state:
                         if review and not state["review"]:
                             state["review"] = {
@@ -237,7 +327,7 @@ class Traffic:
                     self.metrics["image_ok"] += 1
                 if status in (429, 503):
                     self.metrics[f"http_{status}"] += 1
-                if review and ("captcha" in failure.reason.lower() or "xác minh" in failure.reason.lower()):
+                if worker_review:
                     self.metrics["captcha"] += 1
                 atomic_json(self.metrics_path, self.metrics)
 
