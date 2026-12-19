@@ -344,7 +344,10 @@ def close_orphan_browser(profile, port):
 def worker_main(root, worker_id, supervisor_pid, acknowledge_review):
     if os.name == "posix":
         # Linux delivers SIGINT even if the supervisor is killed. Check the fork/exec race too.
-        if ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGINT, 0, 0, 0) or os.getppid() != supervisor_pid:
+        if sys.platform.startswith("linux"):
+            if ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGINT, 0, 0, 0):
+                return 75
+        if os.getppid() != supervisor_pid:
             return 75
     else:
         if not psutil.pid_exists(supervisor_pid):
@@ -511,10 +514,16 @@ def completed_assignments(root, manifest):
 
 def verify_direct_output(root, manifest):
     merged = root / "merged"
+    expected_assigned = manifest["total"] - len(manifest.get("duplicates", []))
+    print(f"[Xác minh] Đang kiểm tra tính toàn vẹn dữ liệu ({expected_assigned} quán)...", flush=True)
     assigned_names = set()
     files = {}
     folders = 0
+    checked = 0
     for _, row, assignment in completed_assignments(root, manifest):
+        checked += 1
+        if checked % 200 == 0:
+            print(f"[Xác minh] Đã kiểm tra {checked}/{expected_assigned} quán ({len(files)} file)...", flush=True)
         name = assignment["output_name"]
         if name in assigned_names:
             raise ValueError(f"Trùng thư mục đã phân công trong merged: {name}.")
@@ -553,6 +562,7 @@ def verify_direct_output(root, manifest):
                          "files_after": len(files), "path": str(merged), "checksums_sha256": digest(index)}
     manifest["status"] = "complete"
     atomic_json(root / "manifest.json", manifest)
+    print(f"[Xác minh] Hoàn tất: {folders} thư mục có ảnh, {len(files)} file hợp lệ.", flush=True)
 
 
 def merge_output(root, manifest):

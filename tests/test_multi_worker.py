@@ -766,3 +766,16 @@ finally:
         merge_output(self.root, manifest)
         self.assertEqual(manifest["status"], "complete")
         self.assertEqual(manifest["merge"]["status"], "verified")
+
+    def test_worker_main_skips_linux_prctl_on_macos(self):
+        from multi_worker import worker_main
+
+        with (
+            patch("multi_worker.os.name", "posix"),
+            patch("multi_worker.sys.platform", "darwin"),
+            patch("multi_worker.os.getppid", return_value=99999),
+            patch("multi_worker.ctypes.CDLL") as cdll_mock,
+        ):
+            code = worker_main(self.root, 1, supervisor_pid=12345, acknowledge_review=False)
+        self.assertEqual(code, 75)
+        cdll_mock.assert_not_called()
