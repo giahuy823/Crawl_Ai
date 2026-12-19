@@ -535,7 +535,8 @@ def verify_direct_output(root, manifest):
         for path in paths:
             file = output / path
             files[file.relative_to(merged).as_posix()] = {"size": file.stat().st_size, "sha256": digest(file)}
-    if len(assigned_names) != manifest["total"]:
+    expected_assigned = manifest["total"] - len(manifest.get("duplicates", []))
+    if len(assigned_names) != expected_assigned:
         raise ValueError("Số thư mục đã phân công không khớp manifest.")
     merged.mkdir(exist_ok=True)
     if any(path.name not in assigned_names or path.is_symlink() for path in merged.iterdir()):

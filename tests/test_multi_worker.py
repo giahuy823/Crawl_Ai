@@ -747,3 +747,22 @@ finally:
             prepare(root_dup, SimpleNamespace(
                 config=self.config, input=dup_src, workers=1, limit=None, from_index=1, profiles_dir=None
             ))
+
+    def test_verify_direct_output_accounts_for_url_duplicates(self):
+        self.source.write_text(json.dumps([
+            {"stt": "1", "title": "Quán A", "url": "https://maps.google.com/?cid=101"},
+            {"stt": "2", "title": "Quán B", "url": "https://maps.google.com/?cid=102"},
+            {"stt": "3", "title": "Quán C trùng A", "url": "https://maps.google.com/?cid=101"},
+        ], ensure_ascii=False), encoding="utf-8")
+        manifest = self.prepare(2)
+        self.assertEqual(manifest["total"], 3)
+        self.assertEqual(len(manifest["duplicates"]), 1)
+        for worker in manifest["workers"]:
+            directory = worker_dir(self.root, worker["id"])
+            assignments = json.loads((self.root / worker["assignments"]).read_text(encoding="utf-8"))
+            atomic_json(directory / "state.json", {
+                "rows": [{"index": a["local_index"], "vendor": a["vendor"], "status": "empty"} for a in assignments]
+            })
+        merge_output(self.root, manifest)
+        self.assertEqual(manifest["status"], "complete")
+        self.assertEqual(manifest["merge"]["status"], "verified")
