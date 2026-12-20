@@ -36,3 +36,4 @@ __pycache__/
 .venv/
 venv/
 *.backup
+.DS_Store
