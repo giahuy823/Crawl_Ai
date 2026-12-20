@@ -4,6 +4,7 @@ from io import BytesIO
 import os
 import re
 import json
+import sys
 import time
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
@@ -501,6 +502,13 @@ def create_browser_config(
     headless: bool = True,
     verbose: bool = True,
 ) -> BrowserConfig:
+    extra_args = [
+        "--disk-cache-size=52428800",
+        "--media-cache-size=52428800",
+    ]
+    if sys.platform == "darwin":
+        # Match Playwright's launch_persistent_context on macOS so saved login cookies decrypt.
+        extra_args.append("--use-mock-keychain")
     return BrowserConfig(
         headless=headless,
         ignore_https_errors=False,
@@ -510,10 +518,7 @@ def create_browser_config(
         viewport_height=800,
         user_agent_mode="random",
         verbose=verbose,
-        extra_args=[
-            "--disk-cache-size=52428800",
-            "--media-cache-size=52428800",
-        ],
+        extra_args=extra_args,
     )
 
 
