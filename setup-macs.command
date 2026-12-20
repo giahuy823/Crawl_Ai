@@ -30,13 +30,6 @@ find_python() {
   return 1
 }
 
-if ! PYTHON_BIN="$(find_python)"; then
-  echo "[LOI] Can Python 3.11 - 3.13 tren macOS (Python 3.14/3.15 chua tuong thich voi fastuuid/crawl4ai)."
-  echo "      Hay cai Python 3.12 qua Homebrew: brew install python@3.12"
-  exit 1
-fi
-echo "[OK] Su dung Python: $PYTHON_BIN ($("$PYTHON_BIN" --version))"
-
 VENV_DIR="venv"
 if [ -x "$VENV_DIR/bin/python" ]; then
   if ! "$VENV_DIR/bin/python" -c "import sys; raise SystemExit(0 if (3, 11) <= sys.version_info < (3, 14) else 1)" >/dev/null 2>&1; then
@@ -46,18 +39,34 @@ if [ -x "$VENV_DIR/bin/python" ]; then
 fi
 
 if [ ! -x "$VENV_DIR/bin/python" ]; then
-  echo "[1/4] Dang tao moi truong ao $VENV_DIR..."
-  "$PYTHON_BIN" -m venv "$VENV_DIR"
+  if PYTHON_BIN="$(find_python)"; then
+    echo "[1/4] Su dung Python: $PYTHON_BIN ($("$PYTHON_BIN" --version))"
+    echo "[1/4] Dang tao moi truong ao $VENV_DIR..."
+    "$PYTHON_BIN" -m venv "$VENV_DIR"
+  else
+    echo "[1/4] Khong co Python 3.11-3.13 san; dang tu tai Python 3.12 qua uv (khong can sudo)..."
+    UV_BIN="${HOME}/.local/bin/uv"
+    if command -v uv >/dev/null 2>&1; then
+      UV_BIN="$(command -v uv)"
+    elif [ ! -x "$UV_BIN" ]; then
+      curl -LsSf https://astral.sh/uv/install.sh | sh
+    fi
+    "$UV_BIN" python install 3.12
+    "$UV_BIN" venv "$VENV_DIR" --python 3.12 --seed
+  fi
 else
-  echo "[1/4] Da co san $VENV_DIR, bo qua tao moi."
+  echo "[1/4] Da co san $VENV_DIR ($("$VENV_DIR/bin/python" --version)), bo qua tao moi."
 fi
 
 echo "[2/4] Dang cap nhat pip va cai dat dependencies..."
 "$VENV_DIR/bin/python" -m pip install --upgrade pip
 "$VENV_DIR/bin/python" -m pip install -r requirements.txt
 
-echo "[3/4] Dang cai dat Playwright Chromium cho macOS..."
+echo "[3/4] Dang cai dat Playwright Chromium & crawl4ai-setup..."
 "$VENV_DIR/bin/python" -m playwright install chromium
+if [ -x "$VENV_DIR/bin/crawl4ai-setup" ]; then
+  "$VENV_DIR/bin/crawl4ai-setup" || true
+fi
 
 echo "[4/4] Dang kiem tra cu phap, cau hinh va unit test..."
 "$VENV_DIR/bin/python" -m py_compile \
