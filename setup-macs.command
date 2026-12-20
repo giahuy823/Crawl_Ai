@@ -9,10 +9,19 @@ echo "  Crawl_Ai - Cai dat moi truong macOS"
 echo "============================================================"
 
 find_python() {
-  local candidates=("python3.12" "python3.11" "python3" "/opt/homebrew/bin/python3" "/usr/local/bin/python3")
+  local candidates=(
+    "python3.12" "python3.13" "python3.11"
+    "/opt/homebrew/opt/python@3.12/bin/python3.12"
+    "/opt/homebrew/opt/python@3.13/bin/python3.13"
+    "/opt/homebrew/opt/python@3.11/bin/python3.11"
+    "/usr/local/opt/python@3.12/bin/python3.12"
+    "/usr/local/opt/python@3.13/bin/python3.13"
+    "/usr/local/opt/python@3.11/bin/python3.11"
+    "python3" "/opt/homebrew/bin/python3" "/usr/local/bin/python3"
+  )
   for cmd in "${candidates[@]}"; do
     if command -v "$cmd" >/dev/null 2>&1; then
-      if "$cmd" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+      if "$cmd" -c "import sys; raise SystemExit(0 if (3, 11) <= sys.version_info < (3, 14) else 1)" >/dev/null 2>&1; then
         command -v "$cmd"
         return 0
       fi
@@ -22,13 +31,20 @@ find_python() {
 }
 
 if ! PYTHON_BIN="$(find_python)"; then
-  echo "[LOI] Can Python 3.11 tro len tren macOS."
-  echo "      Hay cai qua Homebrew: brew install python@3.12"
+  echo "[LOI] Can Python 3.11 - 3.13 tren macOS (Python 3.14/3.15 chua tuong thich voi fastuuid/crawl4ai)."
+  echo "      Hay cai Python 3.12 qua Homebrew: brew install python@3.12"
   exit 1
 fi
 echo "[OK] Su dung Python: $PYTHON_BIN ($("$PYTHON_BIN" --version))"
 
 VENV_DIR="venv"
+if [ -x "$VENV_DIR/bin/python" ]; then
+  if ! "$VENV_DIR/bin/python" -c "import sys; raise SystemExit(0 if (3, 11) <= sys.version_info < (3, 14) else 1)" >/dev/null 2>&1; then
+    echo "[!] $VENV_DIR hien tai khong nam trong Python 3.11-3.13, dang tao lai..."
+    rm -rf "$VENV_DIR"
+  fi
+fi
+
 if [ ! -x "$VENV_DIR/bin/python" ]; then
   echo "[1/4] Dang tao moi truong ao $VENV_DIR..."
   "$PYTHON_BIN" -m venv "$VENV_DIR"

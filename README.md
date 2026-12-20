@@ -33,7 +33,7 @@ Crawl_Ai/
 
 ### Yêu cầu
 - **macOS** (Apple Silicon M1/M2/M3/M4 hoặc Intel)
-- **Python 3.11 trở lên** (nếu chưa có, cài qua Homebrew: `brew install python@3.12`)
+- **Python 3.11 – 3.13** (khuyên dùng **Python 3.12**: `brew install python@3.12`; *chưa hỗ trợ Python 3.14/3.15 do `fastuuid`/`pyo3` chưa tương thích*)
 - **Git** và kết nối Internet
 
 ### Bước 1: Tải code nhánh `Huy-MacEdition`
