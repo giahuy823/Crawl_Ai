@@ -33,7 +33,7 @@ Crawl_Ai/
 
 ### Yêu cầu
 - **macOS** (Apple Silicon M1/M2/M3/M4 hoặc Intel)
-- **Python 3.11 – 3.13** (khuyên dùng **Python 3.12**: `brew install python@3.12`; *chưa hỗ trợ Python 3.14/3.15 do `fastuuid`/`pyo3` chưa tương thích*)
+- **Python 3.11 – 3.13** *(nếu máy chưa có hoặc đang dùng Python 3.14/3.15, `setup-macs.command` sẽ tự tải Python 3.12 qua `uv` trong thư mục user, không cần `sudo`)*
 - **Git** và kết nối Internet
 
 ### Bước 1: Tải code nhánh `Huy-MacEdition`
@@ -51,9 +51,9 @@ chmod +x setup-macs.command
 *(Từ các lần sau có thể bấm đúp trực tiếp `setup-macs.command` trong Finder. Nếu macOS báo Gatekeeper chặn file tải về, bấm chuột phải → **Open** hoặc chạy `xattr -d com.apple.quarantine setup-macs.command`.)*
 
 Script sẽ tự động:
-1. Tìm Python `>= 3.11` và tạo môi trường ảo `venv/`.
+1. Tìm Python `3.11–3.13` (hoặc tự tải Python 3.12 qua `uv` không cần mật khẩu) và tạo môi trường ảo `venv/`.
 2. Cài đặt thư viện trong `requirements.txt`.
-3. Cài đặt trình duyệt Chromium của Playwright cho macOS.
+3. Cài đặt trình duyệt Chromium của Playwright và chạy `crawl4ai-setup`.
 4. Kiểm tra cú pháp Python, đọc thử `config/crawler_config.json` + `data/input/vendors.json` và chạy bộ unit test.
 
 ---
